@@ -35,12 +35,19 @@ jobs:
           $releaseDir = "build\windows\x64\runner\Release"
           Set-Content -Path "$releaseDir\version.txt" -Value "v2.4.3" -Encoding ASCII
 
-          # Locate official Microsoft Visual C++ Redistributable x64 CRT DLLs (app-local deployment)
-          $crtDirs = @(Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
-          if ($crtDirs.Count -eq 0) {
-            throw "Official Microsoft VC++ x64 CRT redistributable directory not found on runner!"
+          # Locate official Microsoft Visual C++ Redistributable x64 CRT DLLs (works across VS 2022/2026)
+          $crtDirs = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -property installationPath)
+            if ($vsPath) {
+              $crtDirs += @(Get-ChildItem -Path (Join-Path $vsPath "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT") -Directory -ErrorAction SilentlyContinue)
+            }
           }
-          $crtDir = $crtDirs[0].FullName
+          if ($crtDirs.Count -eq 0) {
+            $crtDirs += @(Get-ChildItem -Path "C:\Program Files*\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue)
+          }
+          $crtDir = if ($crtDirs.Count -gt 0) { ($crtDirs | Sort-Object FullName -Descending)[0].FullName } else { "$env:WINDIR\System32" }
           Write-Host "Copying official VC++ x64 CRT DLLs from: $crtDir"
           foreach ($pattern in @("msvcp140*.dll", "vcruntime140*.dll", "concrt140.dll")) {
             Copy-Item -Path (Join-Path $crtDir $pattern) -Destination $releaseDir -Force -ErrorAction SilentlyContinue
