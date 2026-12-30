@@ -983,86 +983,150 @@ class _HomeShellState extends State<HomeShell> {
             final hasCustomCtrl =
                 c.gameControlProfiles[g.romHash]?.useCustomOverride ?? false;
             return Card(
-              child: ListTile(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
                 onTap: () => launchGameWithDiagnostics(context, c, g),
                 onLongPress: () => showResetGameCoreDialog(context, c, g),
-                leading: buildGameThumbnail(context, c, g),
-                title: Text(g.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(sys.shortName, style: const TextStyle(fontSize: 12)),
-                      buildGameStatusBadge(context, c, g),
-                      if (g.lastPlayedAt != null)
-                        Text(
-                          '最近 ${g.lastPlayedAt!.toLocal().toString().substring(5, 16)}',
-                          style: const TextStyle(fontSize: 11, color: Colors.amber),
-                        ),
-                      Text(
-                        '核心：${activeCore.displayName.split("（").first}',
-                        style: const TextStyle(fontSize: 11),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: buildGameThumbnail(context, c, g),
                       ),
-                      if (hasCustomCtrl)
-                        const Text('專屬按鍵', style: TextStyle(fontSize: 11, color: Colors.cyan)),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      g.title,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.25,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                PopupMenuButton<String>(
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                  onSelected: (action) async {
+                                    switch (action) {
+                                      case 'cover':
+                                        await showGameCoverDialog(context, c, g);
+                                      case 'core':
+                                        await showPreLaunchCorePickerSheet(context, c, g);
+                                      case 'reset_core':
+                                        await showResetGameCoreDialog(context, c, g);
+                                      case 'rename':
+                                        await showRenameGameDialog(context, c, g);
+                                      case 'rename_file':
+                                        await showRenameGameFileDialog(context, c, g);
+                                      case 'controls':
+                                        await Navigator.push(
+                                          context,
+                                          MaterialPageRoute(
+                                            builder: (_) =>
+                                                ControlMappingScreen(controller: c, game: g),
+                                          ),
+                                        );
+                                      case 'fav':
+                                        await c.toggleFavorite(g);
+                                      case 'delete':
+                                        await showDeleteGameDialog(context, c, g);
+                                    }
+                                  },
+                                  itemBuilder: (_) => [
+                                    const PopupMenuItem(value: 'cover', child: Text('設定／更換遊戲縮圖')),
+                                    const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
+                                    const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
+                                    PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
+                                    if (!g.isBuiltInDemo)
+                                      const PopupMenuItem(
+                                        value: 'rename_file',
+                                        child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
+                                      ),
+                                    PopupMenuItem(
+                                      value: 'controls',
+                                      child: Text(s.t('per_game_controls')),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'fav',
+                                      child: Text(g.isFavorite ? '取消收藏' : s.t('favorite')),
+                                    ),
+                                    PopupMenuItem(value: 'delete', child: Text(s.t('delete_game'))),
+                                  ],
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Expanded(
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      Text(sys.shortName, style: const TextStyle(fontSize: 12)),
+                                      buildGameStatusBadge(context, c, g),
+                                      if (g.lastPlayedAt != null)
+                                        Text(
+                                          '最近 ${g.lastPlayedAt!.toLocal().toString().substring(5, 16)}',
+                                          style: const TextStyle(fontSize: 11, color: Colors.amber),
+                                        ),
+                                      Text(
+                                        '核心：${activeCore.displayName.split("（").first}',
+                                        style: const TextStyle(fontSize: 11),
+                                      ),
+                                      if (hasCustomCtrl)
+                                        const Text(
+                                          '專屬按鍵',
+                                          style: TextStyle(fontSize: 11, color: Colors.cyan),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      minimumSize: const Size(0, 32),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 4,
+                                      ),
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      textStyle: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    onPressed: () => launchGameWithDiagnostics(context, c, g),
+                                    child: Text(s.t('play_now')),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    FilledButton(
-                      onPressed: () => launchGameWithDiagnostics(context, c, g),
-                      child: Text(s.t('play_now')),
-                    ),
-                    PopupMenuButton<String>(
-                      onSelected: (action) async {
-                        switch (action) {
-                          case 'cover':
-                            await showGameCoverDialog(context, c, g);
-                          case 'core':
-                            await showPreLaunchCorePickerSheet(context, c, g);
-                          case 'reset_core':
-                            await showResetGameCoreDialog(context, c, g);
-                          case 'rename':
-                            await showRenameGameDialog(context, c, g);
-                          case 'rename_file':
-                            await showRenameGameFileDialog(context, c, g);
-                          case 'controls':
-                            await Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => ControlMappingScreen(controller: c, game: g),
-                              ),
-                            );
-                          case 'fav':
-                            await c.toggleFavorite(g);
-                          case 'delete':
-                            await showDeleteGameDialog(context, c, g);
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        const PopupMenuItem(value: 'cover', child: Text('設定／更換遊戲縮圖')),
-                        const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
-                        const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
-                        PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
-                        if (!g.isBuiltInDemo)
-                          const PopupMenuItem(
-                            value: 'rename_file',
-                            child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
-                          ),
-                        PopupMenuItem(value: 'controls', child: Text(s.t('per_game_controls'))),
-                        PopupMenuItem(
-                          value: 'fav',
-                          child: Text(g.isFavorite ? '取消收藏' : s.t('favorite')),
-                        ),
-                        PopupMenuItem(value: 'delete', child: Text(s.t('delete_game'))),
-                      ],
-                    ),
-                  ],
                 ),
               ),
             );
@@ -1500,6 +1564,44 @@ class _HomeShellState extends State<HomeShell> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: _openCustomRomsDirDialog,
               ),
+              if (Platform.isAndroid && !kGooglePlayBuild) ...[
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.admin_panel_settings_outlined, color: Colors.amber),
+                  title: const Text('授權寫入自訂資料夾（所有檔案存取權）'),
+                  subtitle: const Text(
+                    '開啟後，下載免費遊戲與 Wi-Fi 傳檔可直接寫入 /storage/emulated/0/... 自訂資料夾',
+                  ),
+                  trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+                  onTap: () async {
+                    await c.pcTranslationService.requestAllFilesPermission();
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('請在系統設定頁開啟「允許管理所有檔案」後返回本 App。'),
+                      ),
+                    );
+                  },
+                ),
+              ],
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.folder_delete_outlined, color: Colors.orangeAccent),
+                title: const Text('管理／刪除內建預設 ROM 檔案（部分／全部）'),
+                subtitle: Text(
+                  c.defaultRomsDir.path,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => InternalRomFilesManagerScreen(controller: c),
+                  ),
+                ),
+              ),
               const Divider(height: 1),
               SwitchListTile(
                 secondary: const Icon(Icons.cloud_sync_outlined),
@@ -1672,7 +1774,7 @@ class _HomeShellState extends State<HomeShell> {
                 onTap: () => showLicensePage(
                   context: context,
                   applicationName: s.t('app_name'),
-                  applicationVersion: kGooglePlayBuild ? '2.4.3 (Google Play)' : '2.4.3',
+                  applicationVersion: kGooglePlayBuild ? '2.4.4 (Google Play)' : '2.4.4',
                   applicationLegalese: '方案 B 永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
                 ),
               ),

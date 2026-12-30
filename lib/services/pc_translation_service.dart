@@ -141,6 +141,27 @@ class PcTranslationService {
     } catch (_) {}
   }
 
+  /// Checks whether Android 11+ "All Files Access" (MANAGE_EXTERNAL_STORAGE) is granted
+  /// so the Personal Edition can write directly into custom folders like `/storage/emulated/0/PonyEmu/Roms`.
+  Future<bool> hasAllFilesPermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('hasAllFilesPermission') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens the Android system settings screen to grant "All Files Access" for this app.
+  Future<bool> requestAllFilesPermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('requestAllFilesPermission') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Discovers 16KB-aligned Libretro cores bundled inside the signed Android APK/AAB
   /// (used by Google Play Store builds with zero runtime binary downloading).
   Future<Map<String, String>> discoverBundledAndroidCores() async {

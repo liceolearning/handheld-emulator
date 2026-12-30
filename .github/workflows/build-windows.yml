@@ -33,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           $releaseDir = "build\windows\x64\runner\Release"
-          Set-Content -Path "$releaseDir\version.txt" -Value "v2.4.3" -Encoding ASCII
+          Set-Content -Path "$releaseDir\version.txt" -Value "v2.4.4" -Encoding ASCII
 
           # Locate official Microsoft Visual C++ Redistributable x64 CRT DLLs (works across VS 2022/2026)
           $crtDirs = @()
@@ -62,12 +62,12 @@ jobs:
           Copy-Item "README.md" -Destination $releaseDir -Force
           Copy-Item "build_win11.bat" -Destination $releaseDir -Force
           Copy-Item "build_windows.bat" -Destination $releaseDir -Force
-          Compress-Archive -Path "$releaseDir\*" -DestinationPath "handheld-emu-v2.4.3-win11-x64.zip" -Force
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath "handheld-emu-v2.4.4-win11-x64.zip" -Force
 
           # Compute SHA-256 checksum & stamp it into the released standalone build_win11.bat
-          $sha = (Get-FileHash "handheld-emu-v2.4.3-win11-x64.zip" -Algorithm SHA256).Hash.ToUpperInvariant()
+          $sha = (Get-FileHash "handheld-emu-v2.4.4-win11-x64.zip" -Algorithm SHA256).Hash.ToUpperInvariant()
           Write-Host "ZIP SHA-256: $sha"
-          Set-Content -Path "handheld-emu-v2.4.3-win11-x64.zip.sha256" -Value "$sha  handheld-emu-v2.4.3-win11-x64.zip" -Encoding ASCII
+          Set-Content -Path "handheld-emu-v2.4.4-win11-x64.zip.sha256" -Value "$sha  handheld-emu-v2.4.4-win11-x64.zip" -Encoding ASCII
           $batRaw = [System.IO.File]::ReadAllText("build_win11.bat", [System.Text.Encoding]::ASCII)
           $batStamped = $batRaw.Replace('set "EXPECTED_SHA256="', "set `"EXPECTED_SHA256=$sha`"")
           $batCrlf = $batStamped.Replace("`r`n", "`n").Replace("`n", "`r`n")
@@ -76,21 +76,21 @@ jobs:
       - name: Upload Windows 11 Portable Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: handheld-emu-v2.4.3-win11-x64
+          name: handheld-emu-v2.4.4-win11-x64
           path: |
-            handheld-emu-v2.4.3-win11-x64.zip
-            handheld-emu-v2.4.3-win11-x64.zip.sha256
+            handheld-emu-v2.4.4-win11-x64.zip
+            handheld-emu-v2.4.4-win11-x64.zip.sha256
             build_win11.bat
 
-      - name: Publish portable ZIP & SHA-256 to GitHub Release v2.4.3
+      - name: Publish portable ZIP & SHA-256 to GitHub Release v2.4.4
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Continue"
-          gh release view v2.4.3 2>$null
+          gh release view v2.4.4 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v2.4.3 --title "Handheld Emulator v2.4.3 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.4.3: P1 SRAM auto-save on back/background/timer/dispose with atomic temp-file writes, Wi-Fi transfer one-time pairing code auth / no wildcard CORS / core upload blocked / overwrite confirmation / 15-min idle auto-shutdown, Windows ZIP-slip fix; P2 multi-file ROM ZIP extraction (.m3u/.cue+.bin) with cache manifest, fixed double percent-decoding for % filenames, fixed build_win11.bat manual URL delayed expansion; P3 strict version matching, bundled official VC++ x64 CRT DLLs, mandatory SHA-256 verification before extraction, and pubspec.yaml check before local compile fallback."
+            gh release create v2.4.4 --title "Handheld Emulator v2.4.4 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.4.4: P1 SRAM auto-save on back/background/timer/dispose with atomic temp-file writes, Wi-Fi transfer one-time pairing code auth / no wildcard CORS / core upload blocked / overwrite confirmation / 15-min idle auto-shutdown, Windows ZIP-slip fix; P2 multi-file ROM ZIP extraction (.m3u/.cue+.bin) with cache manifest, fixed double percent-decoding for % filenames, fixed build_win11.bat manual URL delayed expansion; P3 strict version matching, bundled official VC++ x64 CRT DLLs, mandatory SHA-256 verification before extraction, and pubspec.yaml check before local compile fallback."
           }
           $ErrorActionPreference = "Stop"
-          gh release upload v2.4.3 "handheld-emu-v2.4.3-win11-x64.zip" "handheld-emu-v2.4.3-win11-x64.zip.sha256" "build_win11.bat" --clobber
+          gh release upload v2.4.4 "handheld-emu-v2.4.4-win11-x64.zip" "handheld-emu-v2.4.4-win11-x64.zip.sha256" "build_win11.bat" --clobber

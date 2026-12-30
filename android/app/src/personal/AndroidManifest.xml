@@ -1,6 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Personal sideload flavor only: allows in-app installation of downloaded open-source PC translation layer APKs -->
+    <!-- Personal sideload flavor only: allows in-app installation of PC translation APKs
+         and optional All Files Access so users can write directly to custom ROM folders
+         such as /storage/emulated/0/PonyEmu/Roms on Android 11-16. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <application>
         <provider

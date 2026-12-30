@@ -247,87 +247,148 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                 ...list.map((g) {
                   final activeCore = widget.controller.resolveSelectedCoreSpec(g);
                   return Card(
-                    child: ListTile(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
                       onTap: () => launchGameWithDiagnostics(context, widget.controller, g),
                       onLongPress: () => showResetGameCoreDialog(context, widget.controller, g),
-                      leading: buildGameThumbnail(context, widget.controller, g),
-                      title: Text(g.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            buildGameStatusBadge(context, widget.controller, g),
-                            Text(
-                              '核心：${activeCore.displayName.split("（").first}',
-                              style: const TextStyle(fontSize: 11),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: buildGameThumbnail(context, widget.controller, g),
                             ),
-                            if (g.ipsPatchPath != null)
-                              const Text('IPS', style: TextStyle(fontSize: 11)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(top: 2),
+                                          child: Text(
+                                            g.title,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w600,
+                                              height: 1.25,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      PopupMenuButton<String>(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        onSelected: (action) async {
+                                          switch (action) {
+                                            case 'cover':
+                                              await showGameCoverDialog(context, widget.controller, g);
+                                            case 'core':
+                                              await showPreLaunchCorePickerSheet(
+                                                  context, widget.controller, g);
+                                            case 'reset_core':
+                                              await showResetGameCoreDialog(
+                                                  context, widget.controller, g);
+                                            case 'rename':
+                                              await showRenameGameDialog(context, widget.controller, g);
+                                            case 'rename_file':
+                                              await showRenameGameFileDialog(
+                                                  context, widget.controller, g);
+                                            case 'controls':
+                                              await Navigator.push(
+                                                context,
+                                                MaterialPageRoute(
+                                                  builder: (_) => ControlMappingScreen(
+                                                    controller: widget.controller,
+                                                    game: g,
+                                                  ),
+                                                ),
+                                              );
+                                            case 'fav':
+                                              await widget.controller.toggleFavorite(g);
+                                            case 'delete':
+                                              await showDeleteGameDialog(context, widget.controller, g);
+                                          }
+                                        },
+                                        itemBuilder: (_) => [
+                                          const PopupMenuItem(value: 'cover', child: Text('設定／更換遊戲縮圖')),
+                                          const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
+                                          const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
+                                          PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
+                                          if (!g.isBuiltInDemo)
+                                            const PopupMenuItem(
+                                              value: 'rename_file',
+                                              child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
+                                            ),
+                                          PopupMenuItem(
+                                              value: 'controls', child: Text(s.t('per_game_controls'))),
+                                          PopupMenuItem(
+                                            value: 'fav',
+                                            child: Text(g.isFavorite ? '取消收藏' : s.t('favorite')),
+                                          ),
+                                          PopupMenuItem(value: 'delete', child: Text(s.t('delete_game'))),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      Expanded(
+                                        child: Wrap(
+                                          spacing: 6,
+                                          runSpacing: 4,
+                                          crossAxisAlignment: WrapCrossAlignment.center,
+                                          children: [
+                                            buildGameStatusBadge(context, widget.controller, g),
+                                            Text(
+                                              '核心：${activeCore.displayName.split("（").first}',
+                                              style: const TextStyle(fontSize: 11),
+                                            ),
+                                            if (g.ipsPatchPath != null)
+                                              const Text('IPS', style: TextStyle(fontSize: 11)),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Padding(
+                                        padding: const EdgeInsets.only(right: 8),
+                                        child: FilledButton(
+                                          style: FilledButton.styleFrom(
+                                            minimumSize: const Size(0, 32),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 4,
+                                            ),
+                                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                            textStyle: const TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          onPressed: () => launchGameWithDiagnostics(
+                                            context,
+                                            widget.controller,
+                                            g,
+                                          ),
+                                          child: Text(s.t('play_now')),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
                           ],
                         ),
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          FilledButton(
-                            onPressed: () =>
-                                launchGameWithDiagnostics(context, widget.controller, g),
-                            child: Text(s.t('play_now')),
-                          ),
-                          PopupMenuButton<String>(
-                            onSelected: (action) async {
-                              switch (action) {
-                                case 'cover':
-                                  await showGameCoverDialog(context, widget.controller, g);
-                                case 'core':
-                                  await showPreLaunchCorePickerSheet(
-                                      context, widget.controller, g);
-                                case 'reset_core':
-                                  await showResetGameCoreDialog(
-                                      context, widget.controller, g);
-                                case 'rename':
-                                  await showRenameGameDialog(context, widget.controller, g);
-                                case 'rename_file':
-                                  await showRenameGameFileDialog(context, widget.controller, g);
-                                case 'controls':
-                                  await Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => ControlMappingScreen(
-                                        controller: widget.controller,
-                                        game: g,
-                                      ),
-                                    ),
-                                  );
-                                case 'fav':
-                                  await widget.controller.toggleFavorite(g);
-                                case 'delete':
-                                  await showDeleteGameDialog(context, widget.controller, g);
-                              }
-                            },
-                            itemBuilder: (_) => [
-                              const PopupMenuItem(value: 'cover', child: Text('設定／更換遊戲縮圖')),
-                              const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
-                              const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
-                              PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
-                              if (!g.isBuiltInDemo)
-                                const PopupMenuItem(
-                                  value: 'rename_file',
-                                  child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
-                                ),
-                              PopupMenuItem(
-                                  value: 'controls', child: Text(s.t('per_game_controls'))),
-                              PopupMenuItem(
-                                value: 'fav',
-                                child: Text(g.isFavorite ? '取消收藏' : s.t('favorite')),
-                              ),
-                              PopupMenuItem(value: 'delete', child: Text(s.t('delete_game'))),
-                            ],
-                          ),
-                        ],
                       ),
                     ),
                   );

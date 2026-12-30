@@ -452,6 +452,7 @@ class AppController extends ChangeNotifier {
   }
 
   bool isCoreInstalled(String coreId) {
+    if (CoreDownloadService.isCoreBlocked(coreId)) return false;
     if (isBundledCore(coreId)) return true;
     final pcSys = ConsoleCatalog.byId('pc_win');
     for (final c in pcSys.availableCores) {
@@ -477,7 +478,7 @@ class AppController extends ChangeNotifier {
 
   CoreSpec resolveSelectedCoreSpec(GameEntry game) {
     final sys = ConsoleCatalog.byId(game.consoleId);
-    if (game.selectedCoreId != null) {
+    if (game.selectedCoreId != null && !CoreDownloadService.isCoreBlocked(game.selectedCoreId!)) {
       return sys.coreById(game.selectedCoreId);
     }
     // Prefer an already-installed or bundled core for this console if available
@@ -2472,5 +2473,108 @@ class AppController extends ChangeNotifier {
       failed: failed,
       message: msg,
     );
+  }
+
+  /// Lists all physical files stored inside the app's default internal ROM directory
+  /// (e.g. `/data/user/0/com.handheld.handheld_emulator/files/roms` on Android) so
+  /// users can inspect and partially or completely delete downloaded/received ROM files.
+  Future<List<({File file, String relativePath, int sizeBytes})>>
+      listInternalDefaultRomFiles() async {
+    final root = defaultRomsDir;
+    if (!await root.exists()) return const [];
+    final rootNorm = p.normalize(root.absolute.path);
+    final result = <({File file, String relativePath, int sizeBytes})>[];
+    final queue = <Directory>[root];
+    while (queue.isNotEmpty) {
+      final cur = queue.removeLast();
+      List<FileSystemEntity> entries;
+      try {
+        entries = await cur.list(followLinks: false).toList();
+      } catch (_) {
+        continue;
+      }
+      for (final entity in entries) {
+        if (entity is Directory) {
+          queue.add(entity);
+        } else if (entity is File) {
+          try {
+            final full = p.normalize(entity.absolute.path);
+            if (!p.isWithin(rootNorm, full)) continue;
+            final rel = p.relative(full, from: rootNorm).replaceAll('\\', '/');
+            final stat = await entity.stat();
+            result.add((file: entity, relativePath: rel, sizeBytes: stat.size));
+          } catch (_) {}
+        }
+      }
+    }
+    result.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+    return result;
+  }
+
+  /// Deletes the selected physical files inside [defaultRomsDir], cleans up empty
+  /// subdirectories, and removes matching entries from [games].
+  Future<({int deletedFiles, int removedGames, int freedBytes})>
+      deleteInternalDefaultRomFiles(List<File> filesToDelete) async {
+    final rootNorm = p.normalize(defaultRomsDir.absolute.path);
+    final deletedPaths = <String>{};
+    var deletedFiles = 0;
+    var freedBytes = 0;
+
+    for (final f in filesToDelete) {
+      final norm = p.normalize(f.absolute.path);
+      if (!p.isWithin(rootNorm, norm)) continue;
+      try {
+        if (await f.exists()) {
+          final sz = await f.length();
+          await f.delete();
+          deletedPaths.add(norm);
+          deletedFiles++;
+          freedBytes += sz;
+        }
+      } catch (_) {}
+    }
+
+    // Prune empty subfolders under defaultRomsDir
+    if (await defaultRomsDir.exists()) {
+      try {
+        final dirs = <Directory>[];
+        await for (final entity in defaultRomsDir.list(recursive: true, followLinks: false)) {
+          if (entity is Directory) dirs.add(entity);
+        }
+        dirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+        for (final d in dirs) {
+          try {
+            if (await d.list(followLinks: false).isEmpty) {
+              await d.delete();
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    final beforeGames = games.length;
+    if (deletedPaths.isNotEmpty) {
+      games.removeWhere((g) {
+        if (g.romPath.isEmpty) return false;
+        return deletedPaths.contains(p.normalize(File(g.romPath).absolute.path));
+      });
+    }
+    final removedGames = beforeGames - games.length;
+    if (removedGames > 0) {
+      await _saveMetadata();
+    }
+    notifyListeners();
+    return (
+      deletedFiles: deletedFiles,
+      removedGames: removedGames,
+      freedBytes: freedBytes,
+    );
+  }
+
+  /// Deletes ALL physical files inside [defaultRomsDir] and removes matching entries from [games].
+  Future<({int deletedFiles, int removedGames, int freedBytes})>
+      clearAllInternalDefaultRomFiles() async {
+    final all = await listInternalDefaultRomFiles();
+    return deleteInternalDefaultRomFiles(all.map((e) => e.file).toList());
   }
 }

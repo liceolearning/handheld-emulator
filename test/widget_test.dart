@@ -1017,5 +1017,47 @@ void main() {
       expect(batText, contains('Get-FileHash'));
       expect(batText, contains('if not exist "%CD%\\pubspec.yaml"'));
     }
+
+    // --- v2.4.4: Geardox DOS core removed & blocked; internal default ROM partial/full deletion ---
+    final dosSys = ConsoleCatalog.byId('dos');
+    expect(dosSys.availableCores.any((c) => c.id == 'geardox_libretro'), isFalse);
+    expect(CoreDownloadService.isCoreBlocked('geardox_libretro'), isTrue);
+    final dosGame = GameEntry(
+      id: 'dos_geardox_fallback',
+      title: '大航海時代2',
+      consoleId: 'dos',
+      romPath: '',
+      romHash: 'dos_hash_1',
+      selectedCoreId: 'geardox_libretro',
+    );
+    expect(controller.resolveSelectedCoreSpec(dosGame).id, 'dosbox_pure_libretro');
+
+    await tester.runAsync(() async {
+      final f1 = File(p.join(controller.defaultRomsDir.path, 'wasm4', 'snake.wasm'))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync([1, 2, 3, 4]);
+      final f2 = File(p.join(controller.defaultRomsDir.path, 'gba', '大航海時代2.gba'))
+        ..parent.createSync(recursive: true)
+        ..writeAsBytesSync([5, 6, 7, 8, 9]);
+      await controller.importRomFile(f2, forcedConsoleId: 'gba', copyToRomsDir: false);
+
+      final listed = await controller.listInternalDefaultRomFiles();
+      expect(listed.length, 2);
+
+      // Partial delete: delete only snake.wasm -> keeps 大航海時代2.gba & cleans empty wasm4 folder
+      final partRes = await controller.deleteInternalDefaultRomFiles([f1]);
+      expect(partRes.deletedFiles, 1);
+      expect(partRes.freedBytes, 4);
+      expect(f1.existsSync(), isFalse);
+      expect(f2.existsSync(), isTrue);
+      expect(Directory(p.join(controller.defaultRomsDir.path, 'wasm4')).existsSync(), isFalse);
+
+      // Full delete: clear all remaining files in defaultRomsDir & remove matching GameEntry
+      final clearRes = await controller.clearAllInternalDefaultRomFiles();
+      expect(clearRes.deletedFiles, 1);
+      expect(clearRes.removedGames, 1);
+      expect(f2.existsSync(), isFalse);
+      expect(await controller.listInternalDefaultRomFiles(), isEmpty);
+    });
   });
 }

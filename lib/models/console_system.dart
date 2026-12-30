@@ -944,12 +944,6 @@ class ConsoleCatalog {
           license: 'GPLv2',
           sizeHint: '~4.5 MB',
         ),
-        CoreSpec(
-          id: 'geardox_libretro',
-          displayName: 'Geardox（輕量開源 DOS）',
-          license: 'GPL-3.0-or-later',
-          sizeHint: '~1.2 MB',
-        ),
       ],
       extensions: ['zip', 'dosz', 'exe', 'com', 'bat', 'iso', 'img', 'conf'],
       accentColor: Color(0xFF0F766E),

@@ -1292,7 +1292,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     final remoteFolders = LanTransferService.groupRemoteFolders(_remoteFiles);
 
     return Scaffold(
-      appBar: AppBar(title: Text('${s.t('wifi_title')}（手機 ⇄ 電腦資料夾互傳）')),
+      appBar: AppBar(title: Text('${s.t('wifi_title')}（手機 ⇄ 電腦／手機）')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -1321,7 +1321,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              '啟動後會產生一次性 6 位數配對碼，對方須輸入配對碼才能瀏覽、下載或上傳（閒置 15 分鐘自動關閉；基於安全已停用遠端上傳核心）。',
+                              '支援「手機 ⇄ 電腦」與「手機 ⇄ 手機（同 Wi-Fi 或開手機個人熱點）」。啟動後會產生一次性 6 位數配對碼（閒置 15 分鐘自動關閉；已停用遠端上傳核心）。',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
@@ -1408,13 +1408,46 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                       label: Text(lan.isRunning ? s.t('wifi_stop') : s.t('wifi_start')),
                     ),
                   ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (Platform.isAndroid && !kGooglePlayBuild)
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            await widget.controller.pcTranslationService
+                                .requestAllFilesPermission();
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('請在系統設定開啟「允許管理所有檔案」，即可直接寫入自訂遊戲資料夾。'),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.admin_panel_settings_outlined, size: 18),
+                          label: const Text('授權寫入自訂資料夾'),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) =>
+                                InternalRomFilesManagerScreen(controller: widget.controller),
+                          ),
+                        ),
+                        icon: const Icon(Icons.folder_delete_outlined, size: 18),
+                        label: const Text('管理／刪除內建預設 ROM 檔案'),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
           ),
           const SizedBox(height: 14),
 
-          // Section 2: Direct App-to-App Push / Pull (Android <-> Win11)
+          // Section 2: Direct App-to-App Push / Pull (Phone <-> PC & Phone <-> Phone)
           Card(
             child: Padding(
               padding: const EdgeInsets.all(18),
@@ -1427,7 +1460,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                       SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '二、裝置互傳（手機 ⇄ Win11 檔案／資料夾批次直傳）',
+                          '二、裝置互傳（手機 ⇄ 電腦 ／ 手機 ⇄ 手機 批次直傳）',
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                         ),
                       ),
@@ -1435,7 +1468,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '在另一台手機或電腦開啟上方「啟動伺服器」後，點選下方偵測到的裝置並輸入對方顯示的 6 位數配對碼即可互傳整個資料夾。',
+                    '兩台手機或電腦連同一個 Wi-Fi（或其中一支手機開「個人熱點」給另一支連），在接收端開啟上方「啟動伺服器」，發送端點選下方偵測到的裝置並輸入 6 位數配對碼即可互傳檔案或整個資料夾。',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 10),
@@ -1638,9 +1671,11 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                     children: [
                       Icon(Icons.bluetooth_rounded, color: Colors.blueAccent),
                       SizedBox(width: 8),
-                      Text(
-                        '三、沒有 Wi-Fi 時：使用藍牙傳檔（適合小型 ROM／存檔）',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      Expanded(
+                        child: Text(
+                          '三、沒有 Wi-Fi 時：使用藍牙傳檔（適合小型 ROM／存檔）',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                        ),
                       ),
                     ],
                   ),
@@ -1672,6 +1707,245 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                 )),
         ],
       ),
+    );
+  }
+}
+
+/// Manages physical ROM files stored inside the App's default internal storage folder
+/// (e.g. `/data/user/0/com.handheld.handheld_emulator/files/roms`), supporting both
+/// selective (partial) checkbox deletion and one-tap clear-all deletion.
+class InternalRomFilesManagerScreen extends StatefulWidget {
+  const InternalRomFilesManagerScreen({super.key, required this.controller});
+  final AppController controller;
+
+  @override
+  State<InternalRomFilesManagerScreen> createState() =>
+      _InternalRomFilesManagerScreenState();
+}
+
+class _InternalRomFilesManagerScreenState extends State<InternalRomFilesManagerScreen> {
+  List<({File file, String relativePath, int sizeBytes})> _files = [];
+  final Set<String> _selectedPaths = {};
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    final list = await widget.controller.listInternalDefaultRomFiles();
+    if (!mounted) return;
+    setState(() {
+      _files = list;
+      _selectedPaths.removeWhere((p) => !list.any((e) => e.file.path == p));
+      _loading = false;
+    });
+  }
+
+  Future<void> _deleteSelected() async {
+    if (_selectedPaths.isEmpty) return;
+    final targets = _files.where((e) => _selectedPaths.contains(e.file.path)).toList();
+    final totalBytes = targets.fold<int>(0, (s, e) => s + e.sizeBytes);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('刪除已勾選的內建 ROM 檔案'),
+        content: Text(
+          '確定要永久刪除已勾選的 ${targets.length} 個檔案（約 ${formatTransferBytes(totalBytes)}）嗎？\n'
+          '對應的「我的遊戲」清單項目也會一併移除（存檔不受影響）。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('確認刪除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final res = await widget.controller
+        .deleteInternalDefaultRomFiles(targets.map((e) => e.file).toList());
+    _selectedPaths.clear();
+    await _reload();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已刪除 ${res.deletedFiles} 個檔案，釋放 ${formatTransferBytes(res.freedBytes)}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _deleteAll() async {
+    if (_files.isEmpty) return;
+    final totalBytes = _files.fold<int>(0, (s, e) => s + e.sizeBytes);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空全部內建預設 ROM 檔案'),
+        content: Text(
+          '確定要永久刪除內建預設資料夾內的全部 ${_files.length} 個檔案（共 ${formatTransferBytes(totalBytes)}）嗎？\n'
+          '此動作無法復原（外部自訂資料夾與存檔不受影響）。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('確認全部刪除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final res = await widget.controller.clearAllInternalDefaultRomFiles();
+    _selectedPaths.clear();
+    await _reload();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已清空內建 ROM 資料夾：刪除 ${res.deletedFiles} 個檔案，釋放 ${formatTransferBytes(res.freedBytes)}',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalBytes = _files.fold<int>(0, (s, e) => s + e.sizeBytes);
+    final allSelected = _files.isNotEmpty && _selectedPaths.length == _files.length;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('內建預設 ROM 空間檔案管理'),
+        actions: [
+          IconButton(
+            tooltip: '重新整理',
+            onPressed: _reload,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'App 內建預設 ROM 存放路徑',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                        ),
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          widget.controller.defaultRomsDir.path,
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '共 ${_files.length} 個檔案 · 合計佔用 ${formatTransferBytes(totalBytes)}',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: _files.isEmpty
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        if (allSelected) {
+                                          _selectedPaths.clear();
+                                        } else {
+                                          _selectedPaths
+                                            ..clear()
+                                            ..addAll(_files.map((e) => e.file.path));
+                                        }
+                                      });
+                                    },
+                              icon: Icon(
+                                allSelected
+                                    ? Icons.deselect_rounded
+                                    : Icons.select_all_rounded,
+                                size: 18,
+                              ),
+                              label: Text(allSelected ? '取消全選' : '全選'),
+                            ),
+                            FilledButton.tonalIcon(
+                              onPressed: _selectedPaths.isEmpty ? null : _deleteSelected,
+                              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                              label: Text('刪除已勾選 (${_selectedPaths.length})'),
+                            ),
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Theme.of(context).colorScheme.error,
+                                foregroundColor: Theme.of(context).colorScheme.onError,
+                              ),
+                              onPressed: _files.isEmpty ? null : _deleteAll,
+                              icon: const Icon(Icons.delete_forever_rounded, size: 18),
+                              label: const Text('全部刪除'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (_files.isEmpty)
+                  const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(child: Text('內建預設 ROM 資料夾目前沒有任何檔案。')),
+                    ),
+                  )
+                else
+                  ..._files.map((item) {
+                    final checked = _selectedPaths.contains(item.file.path);
+                    return Card(
+                      child: CheckboxListTile(
+                        value: checked,
+                        onChanged: (v) {
+                          setState(() {
+                            if (v == true) {
+                              _selectedPaths.add(item.file.path);
+                            } else {
+                              _selectedPaths.remove(item.file.path);
+                            }
+                          });
+                        },
+                        title: Text(
+                          item.relativePath,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13.5),
+                        ),
+                        subtitle: Text(formatTransferBytes(item.sizeBytes)),
+                      ),
+                    );
+                  }),
+              ],
+            ),
     );
   }
 }

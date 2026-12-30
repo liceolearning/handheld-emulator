@@ -69,6 +69,7 @@ class CoreDownloadService {
     'nxengine_libretro': '6 秒交叉測試未內含資料檔拒絕載入',
     'dinothawr_libretro': '6 秒交叉測試載入失敗',
     'cannonball_libretro': '6 秒交叉測試未內含街機 ROM 拒絕載入',
+    'geardox_libretro': '實測拒絕載入所有 DOS 遊戲（Core rejected ROM file），請改用 DOSBox-Pure / DOSBox-SVN / DOSBox-core / DOSBox-X',
   };
 
   static bool isCoreBlocked(String coreId) => blockedCoreReasons.containsKey(coreId);

@@ -1,4 +1,4 @@
-# 掌機模擬器 (Handheld Emulator) v2.4.3 繁體中文說明書
+# 掌機模擬器 (Handheld Emulator) v2.4.4 繁體中文說明書
 
 > **語言 / Language**：**繁體中文 (README.zh-TW.md)** | [English (README.md)](./README.md)
 
@@ -11,13 +11,13 @@
 
 ---
 
-## v2.4.3 安全與穩定性修正亮點（依 P1／P2／P3 靜態檢查清單全數完成）
+## v2.4.4 安全與穩定性修正亮點（依 P1／P2／P3 靜態檢查清單全數完成）
 
 1. **【P1】遊戲內存檔（SRAM）防遺失與原子寫入**：加入 `PopScope` 攔截返回鍵、切背景／暫停時立即寫入、遊戲中每 30 秒定時寫入與卸載遊戲前最後寫入，全程先寫暫存檔成功後再替換正式檔，避免返回或切背景遭系統回收導致進度遺失。
 2. **【P1】Wi-Fi 傳檔全面安全強化**：啟動伺服器時隨機產生**一次性 6 位數配對碼**並驗證所有 API；移除萬用 `Access-Control-Allow-Origin: *`；禁止遠端上傳可執行核心（`type=core` 回傳 HTTP 403）；覆蓋既有檔案前需確認（HTTP 409）；閒置 15 分鐘自動關閉伺服器。
 3. **【P1】Windows 匯入存檔 ZIP 路徑穿越防護**：先將反斜線 `\` 轉為 `/`、拒絕絕對路徑與磁碟代號（如 `C:\...` 與 `..\..\...`），並以 `p.isWithin` 驗證目標必在存檔資料夾內才寫入。
 4. **【P2】多檔遊戲 ZIP 完整解壓與特殊檔名修復**：解壓 `.zip` 時安全解出全部檔案（如 `.cue`＋多個 `.bin`），優先回傳 `.m3u`／`.cue`／`.gdi`／`.ccd` 等索引檔，快取不完整會自動重解；Wi-Fi 傳檔移除重複 `Uri.decodeComponent`，支援 `100%.zip`、`a%20b.zip` 與中文檔名原樣傳輸。
-5. **【P3】Windows 11 免安裝包與 `build_win11.bat` 強化**：修正手動輸入網址於括號內失效 Bug；嚴格比對 `v2.4.3` 版本號避免開到舊版；免安裝 ZIP 依微軟散布規範隨附官方 VC++ x64 執行元件（`msvcp140.dll`、`vcruntime140.dll` 等）；解壓前強制比對官方 **SHA-256**，不符即停止；缺 `pubspec.yaml` 時明確提示原始碼下載方式。
+5. **【P3】Windows 11 免安裝包與 `build_win11.bat` 強化**：修正手動輸入網址於括號內失效 Bug；嚴格比對 `v2.4.4` 版本號避免開到舊版；免安裝 ZIP 依微軟散布規範隨附官方 VC++ x64 執行元件（`msvcp140.dll`、`vcruntime140.dll` 等）；解壓前強制比對官方 **SHA-256**，不符即停止；缺 `pubspec.yaml` 時明確提示原始碼下載方式。
 
 ---
 
@@ -59,13 +59,13 @@
 ## Windows 11 電腦版新手執行教學（`build_win11.bat`）
 
 ### 新手免安裝開發工具（直接執行雲端編譯版 EXE）
-1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.3-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.3` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
-2. **VC++ 執行元件說明**：v2.4.3 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.4-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.4` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
+2. **VC++ 執行元件說明**：v2.4.4 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 3. 之後只要把整個 `dist_win11`（或解壓後的資料夾）複製到另外 3 台 Win11 電腦，即可全部免安裝直接執行。
 
-### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.3-src.zip`）
+### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.4-src.zip`）
 1. 安裝 [Flutter SDK for Windows](https://docs.flutter.dev/get-started/install/windows)（解壓至 `C:\flutter`）與免費版 [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/)（勾選「使用 C++ 的桌面開發」）。
-2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.3-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
+2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.4-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
 
 ---
 
