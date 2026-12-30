@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -31,6 +34,8 @@ jobs:
         run: |
           Copy-Item "README.zh-TW.md" -Destination "build\windows\x64\runner\Release\" -Force
           Copy-Item "README.md" -Destination "build\windows\x64\runner\Release\" -Force
+          Copy-Item "build_win11.bat" -Destination "build\windows\x64\runner\Release\" -Force
+          Copy-Item "build_windows.bat" -Destination "build\windows\x64\runner\Release\" -Force
           Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.2.0-win11-x64.zip" -Force
 
       - name: Upload Windows 11 Portable Release Artifact
@@ -38,3 +43,10 @@ jobs:
         with:
           name: handheld-emu-v2.2.0-win11-x64
           path: handheld-emu-v2.2.0-win11-x64.zip
+
+      - name: Publish portable ZIP to GitHub Release v2.2.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v2.2.0 "handheld-emu-v2.2.0-win11-x64.zip" "build_win11.bat" --clobber

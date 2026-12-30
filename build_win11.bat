@@ -13,6 +13,14 @@ echo   Working Folder: %CD%
 echo ============================================================
 echo.
 
+REM 0. If handheld_emulator.exe is right next to this .bat, launch immediately!
+if exist "%CD%\handheld_emulator.exe" (
+  echo [OK] Found handheld_emulator.exe in current folder!
+  echo Launching Handheld Emulator...
+  start "" "%CD%\handheld_emulator.exe"
+  exit /b 0
+)
+
 REM 1. If portable EXE already exists locally, launch immediately!
 if exist "%CD%\dist_win11\handheld_emulator.exe" (
   echo [OK] Found ready-to-run dist_win11\handheld_emulator.exe
