@@ -890,6 +890,7 @@ class WifiTransferScreen extends StatefulWidget {
 
 class _WifiTransferScreenState extends State<WifiTransferScreen> {
   final TextEditingController _peerUrlCtrl = TextEditingController();
+  final TextEditingController _peerPinCtrl = TextEditingController();
   String _transferType = 'rom';
   bool _isBusy = false;
   bool _cancelTransfer = false;
@@ -915,15 +916,37 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       widget.controller.pcTranslationService.setKeepScreenOn(false);
     }
     _peerUrlCtrl.dispose();
+    _peerPinCtrl.dispose();
     super.dispose();
   }
 
   Directory _destDirForType(String type) => switch (type) {
         'bios' => widget.controller.biosDir,
-        'core' => widget.controller.coresDir,
         'save' => widget.controller.savesDir,
         _ => widget.controller.defaultRomsDir,
       };
+
+  Future<bool> _confirmOverwriteDialog(String relativePath) async {
+    if (!mounted) return false;
+    final res = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('目標檔案已存在'),
+        content: Text('對方裝置已有「$relativePath」，是否確定覆蓋？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('略過'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('確認覆蓋'),
+          ),
+        ],
+      ),
+    );
+    return res == true;
+  }
 
   Future<void> _toggle() async {
     final lan = widget.controller.lanService;
@@ -938,6 +961,15 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
         biosDir: widget.controller.biosDir,
         coresDir: widget.controller.coresDir,
         savesDir: widget.controller.savesDir,
+        onAutoStopped: () {
+          widget.controller.pcTranslationService.setKeepScreenOn(false);
+          if (mounted) {
+            setState(() {});
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Wi-Fi 傳檔伺服器閒置逾時，已自動安全關閉')),
+            );
+          }
+        },
         onFileReceived: (type, file) async {
           if (type == 'rom') {
             final ext = p.extension(file.path).toLowerCase().replaceFirst('.', '');
@@ -965,9 +997,16 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
 
   Future<void> _pushFilesToPeer() async {
     final target = _peerUrlCtrl.text.trim();
+    final pin = _peerPinCtrl.text.trim();
     if (target.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('請先點選下方自動偵測到的裝置，或輸入對方網址（例：192.168.1.25:8099）')),
+      );
+      return;
+    }
+    if (pin.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先輸入對方裝置畫面上顯示的 6 位數配對碼')),
       );
       return;
     }
@@ -997,6 +1036,8 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
         baseUrl: target,
         targetType: _transferType,
         file: File(pf.path!),
+        pairingCode: pin,
+        onConfirmOverwrite: _confirmOverwriteDialog,
       );
       if (res.ok) {
         okCount++;
@@ -1014,7 +1055,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     });
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('傳送完成：成功 $okCount 個${failCount > 0 ? "，失敗 $failCount 個" : ""}'),
+        content: Text('傳送完成：成功 $okCount 個${failCount > 0 ? "，失敗/略過 $failCount 個" : ""}'),
       ),
     );
   }
@@ -1023,9 +1064,16 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
   /// Works on Windows 11 filesystem folders and Android SAF `content://` folders alike.
   Future<void> _pushFolderToPeer() async {
     final target = _peerUrlCtrl.text.trim();
+    final pin = _peerPinCtrl.text.trim();
     if (target.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('請先點選下方自動偵測到的裝置，或輸入對方網址（例：192.168.1.25:8099）')),
+      );
+      return;
+    }
+    if (pin.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先輸入對方裝置畫面上顯示的 6 位數配對碼')),
       );
       return;
     }
@@ -1076,6 +1124,8 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
           baseUrl: target,
           targetType: _transferType,
           items: items,
+          pairingCode: pin,
+          onConfirmOverwrite: _confirmOverwriteDialog,
           shouldCancel: () => _cancelTransfer || !mounted,
           onProgress: (done, total, rel) {
             if (!mounted) return;
@@ -1092,6 +1142,8 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
           baseUrl: target,
           targetType: _transferType,
           folder: Directory(dirPath),
+          pairingCode: pin,
+          onConfirmOverwrite: _confirmOverwriteDialog,
           includeFolderName: true,
           shouldCancel: () => _cancelTransfer || !mounted,
           onProgress: (done, total, rel) {
@@ -1125,9 +1177,16 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
 
   Future<void> _browsePeerFiles() async {
     final target = _peerUrlCtrl.text.trim();
+    final pin = _peerPinCtrl.text.trim();
     if (target.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('請先選擇或輸入對方裝置 IP 網址')),
+      );
+      return;
+    }
+    if (pin.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先輸入對方裝置畫面上顯示的 6 位數配對碼')),
       );
       return;
     }
@@ -1139,6 +1198,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     final res = await widget.controller.lanService.fetchPeerFiles(
       baseUrl: target,
       targetType: _transferType,
+      pairingCode: pin,
     );
     if (!mounted) return;
     setState(() {
@@ -1151,7 +1211,8 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
 
   Future<void> _pullSingleFile(RemoteTransferFile rf) async {
     final target = _peerUrlCtrl.text.trim();
-    if (target.isEmpty) return;
+    final pin = _peerPinCtrl.text.trim();
+    if (target.isEmpty || pin.isEmpty) return;
     setState(() {
       _isBusy = true;
       _progressDone = 0;
@@ -1163,6 +1224,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       baseUrl: target,
       remoteFile: rf,
       destDir: destDir,
+      pairingCode: pin,
       preserveSubdirs: true,
     );
     if (res.ok && res.file != null && rf.type == 'rom') {
@@ -1179,7 +1241,8 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
   /// Batch-pulls an entire remote folder (or all remote files) into local storage.
   Future<void> _pullBatchFiles(List<RemoteTransferFile> files, String label) async {
     final target = _peerUrlCtrl.text.trim();
-    if (target.isEmpty || files.isEmpty) return;
+    final pin = _peerPinCtrl.text.trim();
+    if (target.isEmpty || pin.isEmpty || files.isEmpty) return;
     setState(() {
       _isBusy = true;
       _cancelTransfer = false;
@@ -1193,6 +1256,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       baseUrl: target,
       files: files,
       destDir: destDir,
+      pairingCode: pin,
       preserveSubdirs: true,
       shouldCancel: () => _cancelTransfer || !mounted,
       onProgress: (done, total, rel) {
@@ -1257,7 +1321,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              '讓手機與 Win11 連同一台 Wi-Fi。啟動後可用電腦瀏覽器開啟下方網址「直接上傳整個資料夾」或「批次下載整個資料夾」，也可讓另一台掌機模擬器自動連線直傳。',
+                              '啟動後會產生一次性 6 位數配對碼，對方須輸入配對碼才能瀏覽、下載或上傳（閒置 15 分鐘自動關閉；基於安全已停用遠端上傳核心）。',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
@@ -1274,28 +1338,63 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                         color: Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.4),
                         borderRadius: BorderRadius.circular(12),
                       ),
-                      child: Row(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: SelectableText(
-                              lan.serverUrl!,
-                              style: const TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.bold,
-                                fontFamily: 'monospace',
+                          Row(
+                            children: [
+                              Expanded(
+                                child: SelectableText(
+                                  lan.serverUrl!,
+                                  style: const TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.bold,
+                                    fontFamily: 'monospace',
+                                  ),
+                                ),
                               ),
+                              IconButton(
+                                tooltip: '複製網址',
+                                icon: const Icon(Icons.copy_rounded),
+                                onPressed: () {
+                                  Clipboard.setData(ClipboardData(text: lan.serverUrl!));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(content: Text('已複製區域網網址')),
+                                  );
+                                },
+                              ),
+                            ],
+                          ),
+                          if (lan.pairingCode != null) ...[
+                            const Divider(height: 10),
+                            Row(
+                              children: [
+                                const Icon(Icons.lock_rounded, size: 18, color: Colors.amber),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: SelectableText(
+                                    '一次性配對碼：${lan.pairingCode!}',
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.bold,
+                                      fontFamily: 'monospace',
+                                      letterSpacing: 1.5,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: '複製配對碼',
+                                  icon: const Icon(Icons.copy_rounded, size: 18),
+                                  onPressed: () {
+                                    Clipboard.setData(ClipboardData(text: lan.pairingCode!));
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(content: Text('已複製 6 位數配對碼')),
+                                    );
+                                  },
+                                ),
+                              ],
                             ),
-                          ),
-                          IconButton(
-                            tooltip: '複製網址',
-                            icon: const Icon(Icons.copy_rounded),
-                            onPressed: () {
-                              Clipboard.setData(ClipboardData(text: lan.serverUrl!));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('已複製區域網網址')),
-                              );
-                            },
-                          ),
+                          ],
                         ],
                       ),
                     ),
@@ -1336,7 +1435,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '在另一台手機或電腦開啟上方「啟動伺服器」後，此處會自動偵測對方裝置（免記 IP）。支援「整個資料夾批次傳送」與「整包資料夾一鍵拉取」，不用一個一個點。',
+                    '在另一台手機或電腦開啟上方「啟動伺服器」後，點選下方偵測到的裝置並輸入對方顯示的 6 位數配對碼即可互傳整個資料夾。',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 10),
@@ -1378,6 +1477,16 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
+                  TextField(
+                    controller: _peerPinCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: '對方裝置 6 位數配對碼',
+                      hintText: '請輸入對方螢幕上顯示的 6 位數配對碼',
+                      prefixIcon: Icon(Icons.lock_outline_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -1385,7 +1494,6 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                       ('rom', '遊戲 ROM'),
                       ('save', '遊戲存檔'),
                       ('bios', '主機 BIOS'),
-                      ('core', '核心 (.so/.dll)'),
                     ].map((item) {
                       return ChoiceChip(
                         label: Text(item.$2),

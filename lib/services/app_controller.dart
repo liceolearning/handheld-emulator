@@ -669,10 +669,45 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const List<String> _romIndexExtPriority = [
+    'm3u',
+    'cue',
+    'gdi',
+    'ccd',
+    'toc',
+    'pbp',
+    'chd',
+    'iso',
+    'img',
+    'bin',
+  ];
+
+  static String? _pickPreferredExtractedRom(List<File> files, Set<String> allowedExts) {
+    final matching = files.where((f) {
+      final ext = p.extension(f.path).toLowerCase().replaceFirst('.', '');
+      return allowedExts.contains(ext) && f.existsSync() && f.lengthSync() > 0;
+    }).toList();
+    if (matching.isEmpty) return null;
+
+    int rankFor(File f) {
+      final ext = p.extension(f.path).toLowerCase().replaceFirst('.', '');
+      final idx = _romIndexExtPriority.indexOf(ext);
+      return idx >= 0 ? idx : _romIndexExtPriority.length + 1;
+    }
+
+    matching.sort((a, b) {
+      final cmp = rankFor(a).compareTo(rankFor(b));
+      if (cmp != 0) return cmp;
+      return a.path.compareTo(b.path);
+    });
+    return matching.first.path;
+  }
+
   /// Auto-extracts `.zip` ROM archives when the loaded Libretro core does NOT
-  /// natively support `.zip` (for example NDS `.nds` on melonDS/melonDS DS/DeSmuME,
-  /// GBA, SNES, PS1, etc.). Keeps native `.zip` cores (Arcade/MAME/FBNeo/DOSBox-Pure)
-  /// untouched.
+  /// natively support `.zip` (for example PS1 `.cue` + multi-`.bin`, NDS `.nds`,
+  /// GBA, SNES, etc.). Safely extracts ALL files inside the archive (preventing
+  /// ZIP-slip), verifies cache completeness via a manifest file, and prioritizes
+  /// index files (`.m3u`, `.cue`, `.gdi`, `.ccd`) over raw `.bin` tracks.
   String prepareRomPathForCore(GameEntry game, String coreValidExtensions) {
     final romPath = game.romPath;
     if (romPath.isEmpty || !romPath.toLowerCase().endsWith('.zip')) {
@@ -691,25 +726,76 @@ class AppController extends ChangeNotifier {
     if (!zipFile.existsSync()) return romPath;
     try {
       final cacheDir = Directory(p.join(appDataDir!.path, 'zip_cache', game.romHash));
-      if (cacheDir.existsSync()) {
-        for (final f in cacheDir.listSync().whereType<File>()) {
-          final ext = p.extension(f.path).toLowerCase().replaceFirst('.', '');
-          if (exts.contains(ext) && f.lengthSync() > 0) {
-            return f.path;
+      final cacheRoot = p.normalize(cacheDir.absolute.path);
+      final manifestFile = File(p.join(cacheRoot, '.he_zip_manifest.json'));
+
+      // Check existing cache completeness against manifest
+      if (cacheDir.existsSync() && manifestFile.existsSync()) {
+        try {
+          final manifest = jsonDecode(manifestFile.readAsStringSync()) as Map<String, dynamic>;
+          final entries = (manifest['files'] as List?)?.whereType<Map>() ?? const [];
+          if (entries.isNotEmpty) {
+            var complete = true;
+            final cachedFiles = <File>[];
+            for (final item in entries) {
+              final rel = item['rel']?.toString() ?? '';
+              final expectedSize = (item['size'] as int?) ?? -1;
+              final safeRel = sanitizeZipRelativePath(rel);
+              if (safeRel == null) {
+                complete = false;
+                break;
+              }
+              final f = File(p.normalize(p.joinAll([cacheRoot, ...p.posix.split(safeRel)])));
+              if (!p.isWithin(cacheRoot, f.path) ||
+                  !f.existsSync() ||
+                  (expectedSize >= 0 && f.lengthSync() != expectedSize)) {
+                complete = false;
+                break;
+              }
+              cachedFiles.add(f);
+            }
+            if (complete) {
+              final preferred = _pickPreferredExtractedRom(cachedFiles, exts);
+              if (preferred != null) return preferred;
+            }
           }
-        }
+        } catch (_) {}
       }
+
+      // Incomplete or missing cache: cleanly re-extract ALL safe entries
+      if (cacheDir.existsSync()) {
+        try {
+          cacheDir.deleteSync(recursive: true);
+        } catch (_) {}
+      }
+
       final archive = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
+      final extractedFiles = <File>[];
+      final manifestEntries = <Map<String, dynamic>>[];
+
+      cacheDir.createSync(recursive: true);
       for (final entry in archive.files) {
         if (!entry.isFile) continue;
-        final ext = p.extension(entry.name).toLowerCase().replaceFirst('.', '');
-        if (exts.contains(ext)) {
-          cacheDir.createSync(recursive: true);
-          final outFile = File(p.join(cacheDir.path, p.basename(entry.name)));
-          outFile.writeAsBytesSync(entry.content as List<int>, flush: true);
-          return outFile.path;
-        }
+        final safeRel = sanitizeZipRelativePath(entry.name);
+        if (safeRel == null) continue;
+        final outFile = File(p.normalize(p.joinAll([cacheRoot, ...p.posix.split(safeRel)])));
+        if (!p.isWithin(cacheRoot, outFile.path)) continue;
+        outFile.parent.createSync(recursive: true);
+        final data = entry.content as List<int>;
+        outFile.writeAsBytesSync(data, flush: true);
+        extractedFiles.add(outFile);
+        manifestEntries.add({'rel': safeRel, 'size': data.length});
       }
+
+      if (manifestEntries.isNotEmpty) {
+        manifestFile.writeAsStringSync(
+          jsonEncode({'files': manifestEntries}),
+          flush: true,
+        );
+      }
+
+      final preferred = _pickPreferredExtractedRom(extractedFiles, exts);
+      if (preferred != null) return preferred;
     } catch (_) {
       // Fall back to original zip path if extraction fails
     }
@@ -1441,20 +1527,44 @@ class AppController extends ChangeNotifier {
       saveSlots.where((s) => s.gameHash == gameHash).toList()
         ..sort((a, b) => a.slotIndex.compareTo(b.slotIndex));
 
+  /// Writes [bytes] to a temporary file next to [target] and atomically replaces [target]
+  /// so a crash or power loss mid-write never corrupts an existing save file.
+  static Future<void> writeBytesAtomically(File target, List<int> bytes) async {
+    await target.parent.create(recursive: true);
+    final tmp = File('${target.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
+    try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      try {
+        if (Platform.isWindows && await target.exists()) {
+          await target.delete();
+        }
+        await tmp.rename(target.path);
+      } catch (_) {
+        await target.writeAsBytes(bytes, flush: true);
+        if (await tmp.exists()) await tmp.delete();
+      }
+    } catch (_) {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
   Future<SaveSlotRecord> saveDualCopy({
     required GameEntry game,
     required int slotIndex,
     required Uint8List stateBytes,
     Uint8List? thumbnailPng,
+    bool syncToCloud = true,
   }) async {
     final localFile = getLocalSaveFile(game.consoleId, game.romHash, slotIndex);
-    await localFile.parent.create(recursive: true);
-    await localFile.writeAsBytes(stateBytes, flush: true);
+    await writeBytesAtomically(localFile, stateBytes);
 
     String? thumbPath;
     if (thumbnailPng != null && thumbnailPng.isNotEmpty) {
       final thumbFile = File('${localFile.path}.png');
-      await thumbFile.writeAsBytes(thumbnailPng, flush: true);
+      await writeBytesAtomically(thumbFile, thumbnailPng);
       thumbPath = thumbFile.path;
     }
 
@@ -1490,11 +1600,11 @@ class AppController extends ChangeNotifier {
     await _saveMetadata();
     notifyListeners();
 
-    if (settings.cloudSyncFolderPath.trim().isNotEmpty) {
+    if (syncToCloud && settings.cloudSyncFolderPath.trim().isNotEmpty) {
       await mirrorRecordToSyncFolder(record);
     }
 
-    if (settings.autoSyncDrive && driveService.isSignedIn) {
+    if (syncToCloud && settings.autoSyncDrive && driveService.isSignedIn) {
       await uploadRecordToDrive(record);
     }
     return record;
@@ -1662,20 +1772,44 @@ class AppController extends ChangeNotifier {
     return Uint8List.fromList(encoded);
   }
 
+  /// Validates and normalizes a ZIP entry path against ZIP-slip on both POSIX and Windows
+  /// (converts `\` to `/`, rejects drive letters like `C:`, UNC paths, absolute paths, and `..`).
+  /// Returns `null` when the entry is unsafe.
+  static String? sanitizeZipRelativePath(String rawName) {
+    if (rawName.isEmpty || rawName.contains('\x00')) return null;
+    final slashified = rawName.replaceAll('\\', '/').trim();
+    if (slashified.isEmpty || slashified.startsWith('/')) return null;
+    if (RegExp(r'^[A-Za-z]:').hasMatch(slashified)) return null;
+    final rawParts = slashified.split('/');
+    for (final seg in rawParts) {
+      if (seg == '..' || seg.contains(':')) return null;
+    }
+    final normalized = p.posix.normalize(slashified);
+    if (normalized.isEmpty ||
+        normalized == '.' ||
+        normalized == '..' ||
+        normalized.startsWith('/') ||
+        normalized.startsWith('../')) {
+      return null;
+    }
+    return normalized;
+  }
+
   /// Zero-OAuth Method 1 (Import / Restore): Restores saves from a previously exported ZIP.
   Future<({int importedFiles, String message})> importSavesFromZipFile(File zipFile) async {
     try {
       final bytes = await zipFile.readAsBytes();
       final archive = ZipDecoder().decodeBytes(bytes);
       await savesDir.create(recursive: true);
+      final savesRoot = p.normalize(savesDir.absolute.path);
 
       var importedFiles = 0;
       List<dynamic>? metaSlots;
 
       for (final item in archive) {
         if (!item.isFile) continue;
-        final normalized = p.posix.normalize(item.name);
-        if (normalized.startsWith('/') || normalized.startsWith('..')) continue;
+        final normalized = sanitizeZipRelativePath(item.name);
+        if (normalized == null) continue;
 
         final content = item.content as List<int>;
         if (normalized == 'saves_meta.json') {
@@ -1689,9 +1823,9 @@ class AppController extends ChangeNotifier {
         }
 
         final parts = p.posix.split(normalized);
-        final outFile = File(p.joinAll([savesDir.path, ...parts]));
-        await outFile.parent.create(recursive: true);
-        await outFile.writeAsBytes(content, flush: true);
+        final outFile = File(p.normalize(p.joinAll([savesRoot, ...parts])));
+        if (!p.isWithin(savesRoot, outFile.path)) continue;
+        await writeBytesAtomically(outFile, content);
         importedFiles++;
       }
 

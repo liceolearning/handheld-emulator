@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +12,7 @@ import 'package:handheld_emulator/l10n/app_strings.dart';
 import 'package:handheld_emulator/main.dart';
 import 'package:handheld_emulator/models/console_system.dart';
 import 'package:handheld_emulator/models/emulator_models.dart';
+import 'package:handheld_emulator/screens/game_play_screen.dart';
 import 'package:handheld_emulator/services/app_controller.dart';
 import 'package:handheld_emulator/services/core_download_service.dart';
 import 'package:handheld_emulator/services/free_games_service.dart';
@@ -401,6 +404,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:$testPort',
       targetType: 'rom',
       file: romFile,
+      pairingCode: serverLan.pairingCode!,
     );
     expect(sendRes.ok, isTrue);
     expect(receivedFile, isNotNull);
@@ -410,6 +414,7 @@ void main() {
     final listRes = await clientLan.fetchPeerFiles(
       baseUrl: 'http://127.0.0.1:$testPort',
       targetType: 'rom',
+      pairingCode: serverLan.pairingCode!,
     );
     expect(listRes.ok, isTrue);
     expect(listRes.files.any((f) => f.name == 'cover_demo.gba'), isTrue);
@@ -419,6 +424,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:$testPort',
       remoteFile: targetRemote,
       destDir: pulledDir,
+      pairingCode: serverLan.pairingCode!,
     );
     expect(pullRes.ok, isTrue);
     expect(pullRes.file!.readAsBytesSync(), [1, 2, 3, 4]);
@@ -503,6 +509,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:$folderPort',
       targetType: 'rom',
       folder: packDir,
+      pairingCode: serverLan.pairingCode!,
     );
     expect(pushFolderRes.ok, isTrue);
     expect(pushFolderRes.sent, 3);
@@ -513,6 +520,7 @@ void main() {
     final listRes = await clientLan.fetchPeerFiles(
       baseUrl: 'http://127.0.0.1:$folderPort',
       targetType: 'rom',
+      pairingCode: serverLan.pairingCode!,
     );
     expect(listRes.ok, isTrue);
     expect(listRes.files.length, 3);
@@ -526,6 +534,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:$folderPort',
       files: gbaFolder.files,
       destDir: pulledRoot,
+      pairingCode: serverLan.pairingCode!,
       preserveSubdirs: true,
     );
     expect(pullFolderRes.ok, isTrue);
@@ -646,12 +655,14 @@ void main() {
       targetType: 'rom',
       file: upFile,
       relativePath: 'GameDir/Marie.exe',
+      pairingCode: srv.pairingCode!,
     );
     expect(sendFallback.ok, isTrue);
     expect(File(p.join(fallbackRoms.path, 'GameDir', 'Marie.exe')).existsSync(), isTrue);
     final browseFallback = await cli.fetchPeerFiles(
       baseUrl: 'http://127.0.0.1:$port241',
       targetType: 'rom',
+      pairingCode: srv.pairingCode!,
     );
     expect(browseFallback.ok, isTrue);
     expect(browseFallback.files.any((f) => f.relativePath == 'GameDir/Marie.exe'), isTrue);
@@ -718,5 +729,293 @@ void main() {
     expect(dlZip.game, isNotNull);
     expect(dlZip.game!.romPath.startsWith(controller.defaultRomsDir.path), isTrue);
     expect(File(dlZip.game!.romPath).readAsBytesSync(), [0x01, 0x02, 0x03, 0x04]);
+  });
+
+  testWidgets('v2.4.3 P1-P3 fixes: SRAM auto-save, Wi-Fi auth/CORS/core/overwrite/idle, ZIP-slip, multi-file ZIP, % filenames, and build_win11.bat',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v243_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await tester.runAsync(() => controller.initialize(overrideAppDataDir: tmpDir));
+
+    // --- P1-1: SRAM auto-save on background lifecycle + PopScope Back exit + atomic write ---
+    final demoGame = GameEntry(
+      id: 'demo_sram_test',
+      title: 'SRAM Test Demo',
+      consoleId: 'gba',
+      romPath: '',
+      romHash: 'sram_demo_hash_1',
+      isBuiltInDemo: true,
+    );
+    final sramFile = controller.getLocalSaveFile(
+      demoGame.consoleId,
+      demoGame.romHash,
+      SaveSlotRecord.sramSlot,
+    );
+    expect(sramFile.existsSync(), isFalse);
+
+    final navKey = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        home: Builder(
+          builder: (ctx) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () {
+                Navigator.of(ctx).push(
+                  MaterialPageRoute(
+                    builder: (_) => GamePlayScreen(
+                      controller: controller,
+                      game: demoGame,
+                    ),
+                  ),
+                );
+              },
+              child: const Text('Launch'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Launch'));
+    await tester.pumpAndSettle();
+
+    // Backgrounding (paused) must flush SRAM immediately and atomically without leftover .tmp files
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(sramFile.existsSync(), isTrue);
+    expect(sramFile.lengthSync(), greaterThan(0));
+    final leftoverTmps = sramFile.parent
+        .listSync()
+        .where((e) => p.basename(e.path).contains('.tmp.'))
+        .toList();
+    expect(leftoverTmps, isEmpty);
+
+    // Resume app before testing Back navigation (paused disables Flutter frame scheduling)
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+
+    // Delete SRAM, then simulate Back navigation -> PopScope must intercept, write SRAM, and pop
+    sramFile.deleteSync();
+    expect(sramFile.existsSync(), isFalse);
+    await navKey.currentState!.maybePop();
+    await tester.pumpAndSettle();
+    expect(sramFile.existsSync(), isTrue);
+    expect(sramFile.lengthSync(), greaterThan(0));
+    expect(find.text('Launch'), findsOneWidget);
+
+    // --- P1-3: Windows ZIP-slip protection in importSavesFromZipFile ---
+    final evilZip = Archive()
+      ..addFile(ArchiveFile(r'..\..\evil_escape.txt', 4, [1, 2, 3, 4]))
+      ..addFile(ArchiveFile(r'C:\evil_drive.txt', 4, [5, 6, 7, 8]))
+      ..addFile(ArchiveFile('/etc/evil_abs.txt', 4, [9, 10, 11, 12]))
+      ..addFile(ArchiveFile('gba/safe_hash/slot_1.state', 3, [42, 43, 44]));
+    final evilZipFile = File(p.join(tmpDir.path, 'evil_backup.zip'))
+      ..writeAsBytesSync(ZipEncoder().encode(evilZip));
+
+    final impRes = (await tester.runAsync(() => controller.importSavesFromZipFile(evilZipFile)))!;
+    expect(impRes.importedFiles, 1);
+    expect(File(p.join(controller.savesDir.path, 'gba', 'safe_hash', 'slot_1.state')).existsSync(), isTrue);
+    expect(File(p.join(tmpDir.path, 'evil_escape.txt')).existsSync(), isFalse);
+    expect(File(p.join(tmpDir.path, 'C:', 'evil_drive.txt')).existsSync(), isFalse);
+
+    // --- P2-4: Multi-file ROM ZIP extraction (.cue + multi-.bin) + cache completeness ---
+    final ps1Zip = Archive()
+      ..addFile(ArchiveFile('Track 1.bin', 4, [10, 11, 12, 13]))
+      ..addFile(ArchiveFile('Track 2.bin', 4, [20, 21, 22, 23]))
+      ..addFile(ArchiveFile('Game.cue', 18, 'FILE "Track 1.bin"'.codeUnits))
+      ..addFile(ArchiveFile(r'..\..\zipslip.bin', 3, [99, 99, 99]));
+    final ps1ZipFile = File(p.join(tmpDir.path, 'ps1_multi.zip'))
+      ..writeAsBytesSync(ZipEncoder().encode(ps1Zip));
+    final ps1Game = GameEntry(
+      id: 'ps1_zip_test',
+      title: 'PS1 Multi Track',
+      consoleId: 'ps1',
+      romPath: ps1ZipFile.path,
+      romHash: 'ps1_multi_hash',
+    );
+    final preparedPath = controller.prepareRomPathForCore(ps1Game, 'bin|cue|m3u|chd');
+    expect(p.basename(preparedPath), 'Game.cue');
+    final cacheFolder = File(preparedPath).parent;
+    expect(File(p.join(cacheFolder.path, 'Track 1.bin')).existsSync(), isTrue);
+    expect(File(p.join(cacheFolder.path, 'Track 2.bin')).existsSync(), isTrue);
+    expect(File(p.join(tmpDir.path, 'zipslip.bin')).existsSync(), isFalse);
+
+    // Simulate incomplete cache (delete Track 2.bin) -> must detect & re-extract completely
+    File(p.join(cacheFolder.path, 'Track 2.bin')).deleteSync();
+    expect(File(p.join(cacheFolder.path, 'Track 2.bin')).existsSync(), isFalse);
+    final rePreparedPath = controller.prepareRomPathForCore(ps1Game, 'bin|cue|m3u|chd');
+    expect(p.basename(rePreparedPath), 'Game.cue');
+    expect(File(p.join(cacheFolder.path, 'Track 2.bin')).existsSync(), isTrue);
+
+    // --- P1-2 & P2-5: Wi-Fi pairing code auth, no wildcard CORS, block core upload, overwrite confirm, %/CJK filenames, idle shutdown ---
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+    await tester.runAsync(() async {
+      final srvRoot = Directory(p.join(tmpDir.path, 'lan_sec_srv'))..createSync();
+      final srvRoms = Directory(p.join(srvRoot.path, 'roms'))..createSync();
+      final srvBios = Directory(p.join(srvRoot.path, 'bios'))..createSync();
+      final srvCores = Directory(p.join(srvRoot.path, 'cores'))..createSync();
+      final srvSaves = Directory(p.join(srvRoot.path, 'saves'))..createSync();
+      final dlDest = Directory(p.join(tmpDir.path, 'lan_sec_dl'))..createSync();
+
+      final lanSrv = LanTransferService();
+      final lanCli = LanTransferService();
+      addTearDown(() async {
+        await lanSrv.stop();
+        lanCli.stopDiscovery();
+      });
+
+      const secPort = 18129;
+      await lanSrv.start(
+        romsDir: srvRoms,
+        biosDir: srvBios,
+        coresDir: srvCores,
+        savesDir: srvSaves,
+        port: secPort,
+        pairingCodeOverride: '654321',
+        onFileReceived: (_, _) {},
+      );
+      const base = 'http://127.0.0.1:$secPort';
+      expect(lanSrv.pairingCode, '654321');
+
+      // 1. Unauthenticated requests to info, files, download, upload MUST be rejected (401) & NO wildcard CORS
+      final noAuthInfo = await http.get(Uri.parse('$base/api/info'));
+      expect(noAuthInfo.statusCode, 401);
+      expect(noAuthInfo.headers['access-control-allow-origin'], isNull);
+
+      final noAuthList = await http.get(Uri.parse('$base/api/files?type=rom'));
+      expect(noAuthList.statusCode, 401);
+
+      final noAuthDl = await http.get(Uri.parse('$base/download?type=rom&rel=test.gba'));
+      expect(noAuthDl.statusCode, 401);
+
+      final noAuthUp = await http.post(
+        Uri.parse('$base/upload?type=rom&name=unauth.gba'),
+        body: [1, 2, 3],
+      );
+      expect(noAuthUp.statusCode, 401);
+
+      // Cross-origin browser request MUST be rejected (403)
+      final crossOrigin = await http.get(
+        Uri.parse('$base/api/info'),
+        headers: {
+          'Origin': 'https://evil.example',
+          'X-Pairing-Code': '654321',
+        },
+      );
+      expect(crossOrigin.statusCode, 403);
+
+      // 2. Remote core upload (type=core) MUST be rejected even with valid pairing code (403)
+      final fakeSo = File(p.join(tmpDir.path, 'evil_core.so'))..writeAsBytesSync([0x7F, 0x45, 0x4C, 0x46]);
+      final coreUploadRes = await lanCli.sendFileToPeer(
+        baseUrl: base,
+        targetType: 'core',
+        file: fakeSo,
+        pairingCode: '654321',
+      );
+      expect(coreUploadRes.ok, isFalse);
+      expect(coreUploadRes.message, contains('403'));
+      expect(File(p.join(srvCores.path, 'evil_core.so')).existsSync(), isFalse);
+
+      // 3. P2-5: Special % and CJK filenames must roundtrip unchanged on upload & download
+      final specialNames = ['100%.zip', 'a%20b.zip', '中文遊戲.gba'];
+      for (final fname in specialNames) {
+        final payload = utf8.encode(fname);
+        final f = File(p.join(tmpDir.path, fname))..writeAsBytesSync(payload);
+        final up = await lanCli.sendFileToPeer(
+          baseUrl: base,
+          targetType: 'rom',
+          file: f,
+          pairingCode: '654321',
+        );
+        expect(up.ok, isTrue, reason: 'Failed uploading $fname: ${up.message}');
+        expect(File(p.join(srvRoms.path, fname)).existsSync(), isTrue);
+      }
+
+      final listed = await lanCli.fetchPeerFiles(
+        baseUrl: base,
+        targetType: 'rom',
+        pairingCode: '654321',
+      );
+      expect(listed.ok, isTrue);
+      for (final fname in specialNames) {
+        final match = listed.files.firstWhere((rf) => rf.name == fname);
+        final pulled = await lanCli.pullFileFromPeer(
+          baseUrl: base,
+          remoteFile: match,
+          destDir: dlDest,
+          pairingCode: '654321',
+        );
+        expect(pulled.ok, isTrue, reason: 'Failed pulling $fname: ${pulled.message}');
+        expect(p.basename(pulled.file!.path), fname);
+        expect(pulled.file!.readAsBytesSync(), utf8.encode(fname));
+      }
+
+      // 4. Overwrite confirmation: uploading an existing file without confirmation returns 409 & preserves content
+      final newContent = File(p.join(tmpDir.path, 'overwrite_src.tmp'))..writeAsBytesSync([9, 9, 9, 9]);
+      final blockedOverwrite = await lanCli.sendFileToPeer(
+        baseUrl: base,
+        targetType: 'rom',
+        file: newContent,
+        relativePath: '100%.zip',
+        pairingCode: '654321',
+      );
+      expect(blockedOverwrite.ok, isFalse);
+      expect(blockedOverwrite.message, contains('409'));
+      expect(File(p.join(srvRoms.path, '100%.zip')).readAsBytesSync(), utf8.encode('100%.zip'));
+
+      var confirmAsked = false;
+      final confirmedOverwrite = await lanCli.sendFileToPeer(
+        baseUrl: base,
+        targetType: 'rom',
+        file: newContent,
+        relativePath: '100%.zip',
+        pairingCode: '654321',
+        onConfirmOverwrite: (rel) async {
+          confirmAsked = rel == '100%.zip';
+          return true;
+        },
+      );
+      expect(confirmAsked, isTrue);
+      expect(confirmedOverwrite.ok, isTrue);
+      expect(File(p.join(srvRoms.path, '100%.zip')).readAsBytesSync(), [9, 9, 9, 9]);
+
+      // 5. Idle auto-shutdown closes server automatically after timeout
+      await lanSrv.stop();
+      var autoStopped = false;
+      await lanSrv.start(
+        romsDir: srvRoms,
+        biosDir: srvBios,
+        coresDir: srvCores,
+        savesDir: srvSaves,
+        port: 18130,
+        idleTimeout: const Duration(milliseconds: 220),
+        onAutoStopped: () => autoStopped = true,
+        onFileReceived: (_, _) {},
+      );
+      expect(lanSrv.isRunning, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      expect(lanSrv.isRunning, isFalse);
+      expect(autoStopped, isTrue);
+    });
+
+    // --- P2-6 & P3-7/9/10: build_win11.bat structural verification ---
+    final batFile = File('build_win11.bat');
+    if (batFile.existsSync()) {
+      final batBytes = batFile.readAsBytesSync();
+      expect(batBytes.every((b) => b < 128), isTrue, reason: 'build_win11.bat must be pure ASCII');
+      final batText = batFile.readAsStringSync();
+      expect(batText, contains('EnableDelayedExpansion'));
+      expect(batText, contains('!MANUAL_URL!'));
+      expect(batText, contains('version.txt'));
+      expect(batText, isNot(contains('handheld-emu-*win11-x64*.zip')));
+      expect(batText, contains('Get-FileHash'));
+      expect(batText, contains('if not exist "%CD%\\pubspec.yaml"'));
+    }
   });
 }

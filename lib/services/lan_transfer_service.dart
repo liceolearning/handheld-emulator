@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
@@ -74,18 +75,28 @@ String formatTransferBytes(int bytes) {
 /// Bidirectional Wi-Fi LAN File Transfer Service (Android Phone <-> Windows 11 PC):
 /// 1) Browser Web UI (Upload to this device + Download from this device via Chrome/Edge)
 /// 2) App-to-App Direct Push & Pull with automatic UDP LAN discovery (port 8100)
+/// Security: requires a one-time 6-digit pairing code on all APIs, forbids wildcard CORS
+/// and remote executable core uploads, prompts before overwriting existing files, and
+/// automatically shuts down after idle timeout.
 class LanTransferService {
   static const int defaultHttpPort = 8099;
   static const int discoveryUdpPort = 8100;
+  static const Duration defaultIdleTimeout = Duration(minutes: 15);
+  static const Set<String> _allowedUploadTypes = {'rom', 'save', 'bios'};
 
   HttpServer? _server;
   RawDatagramSocket? _udpSocket;
   RawDatagramSocket? _beaconSocket;
   Timer? _beaconTimer;
+  Timer? _idleTimer;
+  DateTime _lastActivityAt = DateTime.now();
+  Duration _idleTimeout = defaultIdleTimeout;
+  void Function()? _onAutoStopped;
 
   final List<String> logs = [];
   final Map<String, DiscoveredTransferPeer> _peersByKey = {};
   String? serverUrl;
+  String? pairingCode;
   int _activePort = defaultHttpPort;
   String _deviceLabel = _defaultDeviceLabel();
 
@@ -94,6 +105,43 @@ class LanTransferService {
     final now = DateTime.now();
     _peersByKey.removeWhere((_, v) => now.difference(v.seenAt).inSeconds > 15);
     return _peersByKey.values.toList();
+  }
+
+  static String _generatePairingCode() {
+    final rng = Random.secure();
+    final n = rng.nextInt(900000) + 100000; // 6-digit numeric code (100000..999999)
+    return n.toString();
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  bool _isAuthorized(HttpRequest req) {
+    final expected = pairingCode;
+    if (expected == null || expected.isEmpty) return false;
+    final headerCode = req.headers.value('x-pairing-code')?.trim();
+    if (headerCode != null && headerCode.isNotEmpty) {
+      return _constantTimeEquals(headerCode, expected);
+    }
+    final queryCode = req.uri.queryParameters['token']?.trim();
+    if (queryCode != null && queryCode.isNotEmpty) {
+      return _constantTimeEquals(queryCode, expected);
+    }
+    return false;
+  }
+
+  bool _isSameOriginOrNoOrigin(HttpRequest req) {
+    final origin = req.headers.value('origin')?.trim();
+    if (origin == null || origin.isEmpty) return true;
+    final host = req.headers.value(HttpHeaders.hostHeader)?.trim();
+    if (host == null || host.isEmpty) return false;
+    return origin == 'http://$host' || origin == 'https://$host';
   }
 
   static String _defaultDeviceLabel() {
@@ -129,6 +177,9 @@ class LanTransferService {
     Directory? fallbackRomsDir,
     required void Function(String targetType, File savedFile) onFileReceived,
     int port = defaultHttpPort,
+    String? pairingCodeOverride,
+    Duration idleTimeout = defaultIdleTimeout,
+    void Function()? onAutoStopped,
   }) async {
     if (_server != null) return serverUrl;
 
@@ -159,10 +210,18 @@ class LanTransferService {
     final ip = await _detectLocalIp();
     _activePort = port;
     _deviceLabel = _defaultDeviceLabel();
+    pairingCode = (pairingCodeOverride != null && pairingCodeOverride.trim().isNotEmpty)
+        ? pairingCodeOverride.trim()
+        : _generatePairingCode();
+    _idleTimeout = idleTimeout;
+    _onAutoStopped = onAutoStopped;
+    _lastActivityAt = DateTime.now();
+
     _server = await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
     serverUrl = 'http://$ip:$port';
-    _log('雙向 Wi-Fi 傳檔伺服器已啟動：$serverUrl（存放路徑：${effectiveRomsDir.path}）');
+    _log('雙向 Wi-Fi 傳檔伺服器已啟動：$serverUrl（配對碼：$pairingCode · 閒置 ${_idleTimeout.inMinutes > 0 ? "${_idleTimeout.inMinutes} 分鐘" : "${_idleTimeout.inSeconds} 秒"}自動關閉）');
     _startLanBeacon();
+    _startIdleWatchdog();
 
     Directory dirForType(String t) => switch (t) {
           'bios' => biosDir,
@@ -182,23 +241,39 @@ class LanTransferService {
       }
 
       try {
-        req.response.headers.set('Access-Control-Allow-Origin', '*');
-        req.response.headers.set('Access-Control-Allow-Headers', '*');
-        req.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
         req.response.headers.set('Cache-Control', 'no-store');
-        if (req.method == 'OPTIONS') {
+        req.response.headers.set('X-Content-Type-Options', 'nosniff');
+
+        // Reject cross-origin browser requests (no wildcard CORS)
+        if (!_isSameOriginOrNoOrigin(req)) {
           await safeDrainRequest();
-          req.response.statusCode = 204;
+          req.response.statusCode = 403;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'ok': false, 'error': '禁止跨來源存取'}));
           await req.response.close();
           return;
         }
 
+        // Serve the browser UI shell without secrets; all data APIs require pairing code
         if (req.method == 'GET' && req.uri.path == '/') {
+          _lastActivityAt = DateTime.now();
           req.response.headers.contentType = ContentType.html;
           req.response.write(_webManagerHtml());
           await req.response.close();
           return;
         }
+
+        // Require one-time pairing code on ALL API endpoints
+        if (!_isAuthorized(req)) {
+          await safeDrainRequest();
+          req.response.statusCode = 401;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'ok': false, 'error': '配對碼錯誤或未提供'}));
+          await req.response.close();
+          return;
+        }
+
+        _lastActivityAt = DateTime.now();
 
         if (req.method == 'GET' && req.uri.path == '/api/info') {
           req.response.headers.contentType = ContentType.json;
@@ -254,11 +329,15 @@ class LanTransferService {
 
         if (req.method == 'GET' && req.uri.path == '/download') {
           final type = req.uri.queryParameters['type'] ?? 'rom';
+          // queryParameters is already percent-decoded by Dart Uri; do NOT decode twice!
           final rawRel = req.uri.queryParameters['rel'] ?? '';
+          final safeRel = sanitizeRelativePath(rawRel);
           final root = dirForType(type);
-          final decodedRel = Uri.decodeComponent(rawRel);
-          final candidate = File(p.normalize(p.join(root.path, decodedRel)));
-          if (!p.isWithin(root.path, candidate.path) || !await candidate.exists()) {
+          final rootNorm = p.normalize(root.absolute.path);
+          final candidate = safeRel.isEmpty
+              ? null
+              : File(p.normalize(p.joinAll([rootNorm, ...safeRel.split('/')])));
+          if (candidate == null || !p.isWithin(rootNorm, candidate.path) || !await candidate.exists()) {
             req.response.statusCode = 404;
             req.response.write('File not found');
             await req.response.close();
@@ -278,14 +357,27 @@ class LanTransferService {
         }
 
         if (req.method == 'POST' && req.uri.path == '/upload') {
-          final targetType = req.uri.queryParameters['type'] ?? 'rom';
+          final targetType = (req.uri.queryParameters['type'] ?? 'rom').toLowerCase();
+          if (!_allowedUploadTypes.contains(targetType)) {
+            await safeDrainRequest();
+            req.response.statusCode = 403;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({
+              'ok': false,
+              'error': targetType == 'core'
+                  ? '基於安全考量，已禁止透過 Wi-Fi 遠端上傳可執行核心'
+                  : '不支援的上傳分類：$targetType',
+            }));
+            await req.response.close();
+            return;
+          }
+
+          // queryParameters is already percent-decoded by Dart Uri; do NOT decode twice!
           final rawRel = req.uri.queryParameters['rel'] ?? '';
           final rawName = req.uri.queryParameters['name'] ??
               'upload_${DateTime.now().millisecondsSinceEpoch}.bin';
-          final decodedCandidate = rawRel.trim().isNotEmpty
-              ? Uri.decodeComponent(rawRel)
-              : Uri.decodeComponent(rawName);
-          final safeRel = sanitizeRelativePath(decodedCandidate);
+          final candidateRel = rawRel.trim().isNotEmpty ? rawRel : rawName;
+          final safeRel = sanitizeRelativePath(candidateRel);
           if (safeRel.isEmpty) {
             await safeDrainRequest();
             req.response.statusCode = 400;
@@ -294,10 +386,13 @@ class LanTransferService {
             return;
           }
 
+          final allowOverwrite = req.uri.queryParameters['overwrite'] == '1' ||
+              req.headers.value('x-allow-overwrite') == '1';
+
           var targetDir = dirForType(targetType);
           final segments = safeRel.split('/');
-          var outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
-          if (!p.isWithin(targetDir.path, outFile.path)) {
+          var outFile = File(p.normalize(p.joinAll([targetDir.absolute.path, ...segments])));
+          if (!p.isWithin(p.normalize(targetDir.absolute.path), outFile.path)) {
             await safeDrainRequest();
             req.response.statusCode = 400;
             req.response.write('Invalid target path');
@@ -305,18 +400,48 @@ class LanTransferService {
             return;
           }
 
+          if (await outFile.exists() && !allowOverwrite) {
+            await safeDrainRequest();
+            req.response.statusCode = 409;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({
+              'ok': false,
+              'code': 'FILE_EXISTS',
+              'file': safeRel,
+              'error': '檔案已存在，需確認覆蓋',
+            }));
+            await req.response.close();
+            return;
+          }
+
+          final stamp = DateTime.now().microsecondsSinceEpoch;
+          var tempFile = File('${outFile.path}.he_tmp_$stamp');
           IOSink sink;
           try {
-            await outFile.parent.create(recursive: true);
-            sink = outFile.openWrite();
+            await tempFile.parent.create(recursive: true);
+            sink = tempFile.openWrite();
           } catch (_) {
             // Fallback to private app romsDir if Android Scoped Storage denies write
             if (targetType == 'rom' && fallbackRomsDir != null) {
               targetDir = fallbackRomsDir;
               effectiveRomsDir = fallbackRomsDir;
-              outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
-              await outFile.parent.create(recursive: true);
-              sink = outFile.openWrite();
+              outFile = File(p.normalize(p.joinAll([targetDir.absolute.path, ...segments])));
+              if (await outFile.exists() && !allowOverwrite) {
+                await safeDrainRequest();
+                req.response.statusCode = 409;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({
+                  'ok': false,
+                  'code': 'FILE_EXISTS',
+                  'file': safeRel,
+                  'error': '檔案已存在，需確認覆蓋',
+                }));
+                await req.response.close();
+                return;
+              }
+              tempFile = File('${outFile.path}.he_tmp_$stamp');
+              await tempFile.parent.create(recursive: true);
+              sink = tempFile.openWrite();
             } else {
               rethrow;
             }
@@ -326,8 +451,26 @@ class LanTransferService {
           try {
             await sink.addStream(req);
             await sink.flush();
-          } finally {
+          } catch (_) {
             await sink.close();
+            try {
+              if (await tempFile.exists()) await tempFile.delete();
+            } catch (_) {}
+            rethrow;
+          }
+          await sink.close();
+
+          try {
+            if (await outFile.exists()) {
+              await outFile.delete();
+            }
+            await tempFile.rename(outFile.path);
+          } catch (_) {
+            final bytes = await tempFile.readAsBytes();
+            await outFile.writeAsBytes(bytes, flush: true);
+            try {
+              if (await tempFile.exists()) await tempFile.delete();
+            } catch (_) {}
           }
 
           final sizeKb = ((await outFile.length()) / 1024).toStringAsFixed(1);
@@ -361,7 +504,28 @@ class LanTransferService {
     return serverUrl;
   }
 
+  void _startIdleWatchdog() {
+    _idleTimer?.cancel();
+    final tick = _idleTimeout < const Duration(seconds: 10)
+        ? Duration(milliseconds: (_idleTimeout.inMilliseconds ~/ 2).clamp(50, 5000))
+        : const Duration(seconds: 10);
+    _idleTimer = Timer.periodic(tick, (_) async {
+      if (!isRunning) {
+        _idleTimer?.cancel();
+        return;
+      }
+      if (DateTime.now().difference(_lastActivityAt) >= _idleTimeout) {
+        _log('閒置逾時，已自動關閉 Wi-Fi 傳檔伺服器');
+        final cb = _onAutoStopped;
+        await stop();
+        cb?.call();
+      }
+    });
+  }
+
   Future<void> stop() async {
+    _idleTimer?.cancel();
+    _idleTimer = null;
     _beaconTimer?.cancel();
     _beaconTimer = null;
     _beaconSocket?.close();
@@ -369,6 +533,7 @@ class LanTransferService {
     await _server?.close(force: true);
     _server = null;
     serverUrl = null;
+    pairingCode = null;
     _log('Wi-Fi 伺服器已停止');
   }
 
@@ -477,11 +642,16 @@ class LanTransferService {
 
   /// Sends a local file directly to another Handheld Emulator device over Wi-Fi LAN.
   /// When [relativePath] is provided (e.g. `GBA/Pokemon.gba`), subfolder structure is preserved.
+  /// Requires [pairingCode] displayed on the receiving device. If the file already exists on the
+  /// receiver and [allowOverwrite] is false, [onConfirmOverwrite] is invoked before replacing.
   Future<({bool ok, String message})> sendFileToPeer({
     required String baseUrl,
     required String targetType,
     required File file,
     String? relativePath,
+    String pairingCode = '',
+    bool allowOverwrite = false,
+    Future<bool> Function(String relativePath)? onConfirmOverwrite,
   }) async {
     if (!await file.exists()) {
       return (ok: false, message: '找不到本機檔案：${file.path}');
@@ -490,27 +660,60 @@ class LanTransferService {
     final fileName = p.basename(file.path);
     final safeRel =
         relativePath != null && relativePath.trim().isNotEmpty ? sanitizeRelativePath(relativePath) : '';
+    final label = safeRel.isNotEmpty ? safeRel : fileName;
     final relParam = safeRel.isNotEmpty ? '&rel=${Uri.encodeComponent(safeRel)}' : '';
-    final uri = Uri.parse(
-      '$cleanBase/upload?type=${Uri.encodeComponent(targetType)}&name=${Uri.encodeComponent(fileName)}$relParam',
-    );
-    final client = http.Client();
+
+    Future<http.StreamedResponse> postOnce(bool overwrite) async {
+      final owParam = overwrite ? '&overwrite=1' : '';
+      final uri = Uri.parse(
+        '$cleanBase/upload?type=${Uri.encodeComponent(targetType)}&name=${Uri.encodeComponent(fileName)}$relParam$owParam',
+      );
+      final client = http.Client();
+      try {
+        final req = http.StreamedRequest('POST', uri);
+        if (pairingCode.trim().isNotEmpty) {
+          req.headers['X-Pairing-Code'] = pairingCode.trim();
+        }
+        if (overwrite) {
+          req.headers['X-Allow-Overwrite'] = '1';
+        }
+        req.contentLength = await file.length();
+        final sendFuture = client.send(req);
+        await file.openRead().pipe(req.sink);
+        final resp = await sendFuture;
+        // Consume response body before closing client
+        await resp.stream.drain<void>();
+        return resp;
+      } finally {
+        client.close();
+      }
+    }
+
     try {
-      final req = http.StreamedRequest('POST', uri);
-      req.contentLength = await file.length();
-      final sendFuture = client.send(req);
-      await file.openRead().pipe(req.sink);
-      final resp = await sendFuture;
+      var resp = await postOnce(allowOverwrite);
+      if (resp.statusCode == 409 && !allowOverwrite && onConfirmOverwrite != null) {
+        final confirmed = await onConfirmOverwrite(label);
+        if (!confirmed) {
+          return (ok: false, message: '已略過既有檔案：$label');
+        }
+        resp = await postOnce(true);
+      }
       if (resp.statusCode == 200) {
-        final label = safeRel.isNotEmpty ? safeRel : fileName;
         _log('已傳送至 $cleanBase [$targetType]：$label');
         return (ok: true, message: '已成功傳送：$label');
+      }
+      if (resp.statusCode == 401) {
+        return (ok: false, message: '配對碼錯誤或未輸入 (HTTP 401)');
+      }
+      if (resp.statusCode == 403) {
+        return (ok: false, message: '對方拒絕上傳此分類（核心禁止遠端上傳，HTTP 403）');
+      }
+      if (resp.statusCode == 409) {
+        return (ok: false, message: '對方已存在同名檔案，未確認覆蓋 (HTTP 409)：$label');
       }
       return (ok: false, message: '對方回應錯誤 (HTTP ${resp.statusCode})');
     } catch (e) {
       return (ok: false, message: '無法連線至 $cleanBase：$e');
-    } finally {
-      client.close();
     }
   }
 
@@ -520,6 +723,9 @@ class LanTransferService {
     required String baseUrl,
     required String targetType,
     required Directory folder,
+    String pairingCode = '',
+    bool allowOverwrite = false,
+    Future<bool> Function(String relativePath)? onConfirmOverwrite,
     bool includeFolderName = true,
     bool Function()? shouldCancel,
     void Function(int done, int total, String currentRel)? onProgress,
@@ -555,6 +761,9 @@ class LanTransferService {
       baseUrl: baseUrl,
       targetType: targetType,
       items: items,
+      pairingCode: pairingCode,
+      allowOverwrite: allowOverwrite,
+      onConfirmOverwrite: onConfirmOverwrite,
       shouldCancel: shouldCancel,
       onProgress: onProgress,
     );
@@ -565,6 +774,9 @@ class LanTransferService {
     required String baseUrl,
     required String targetType,
     required List<({File file, String relativePath})> items,
+    String pairingCode = '',
+    bool allowOverwrite = false,
+    Future<bool> Function(String relativePath)? onConfirmOverwrite,
     bool Function()? shouldCancel,
     void Function(int done, int total, String currentRel)? onProgress,
   }) async {
@@ -583,6 +795,9 @@ class LanTransferService {
         targetType: targetType,
         file: item.file,
         relativePath: item.relativePath,
+        pairingCode: pairingCode,
+        allowOverwrite: allowOverwrite,
+        onConfirmOverwrite: onConfirmOverwrite,
       );
       if (res.ok) {
         sent++;
@@ -610,12 +825,23 @@ class LanTransferService {
   Future<({bool ok, List<RemoteTransferFile> files, String message})> fetchPeerFiles({
     required String baseUrl,
     required String targetType,
+    String pairingCode = '',
   }) async {
     final cleanBase = _normalizeBaseUrl(baseUrl);
     try {
+      final headers = <String, String>{};
+      if (pairingCode.trim().isNotEmpty) {
+        headers['X-Pairing-Code'] = pairingCode.trim();
+      }
       final resp = await http
-          .get(Uri.parse('$cleanBase/api/files?type=${Uri.encodeComponent(targetType)}'))
+          .get(
+            Uri.parse('$cleanBase/api/files?type=${Uri.encodeComponent(targetType)}'),
+            headers: headers,
+          )
           .timeout(const Duration(seconds: 6));
+      if (resp.statusCode == 401) {
+        return (ok: false, files: const <RemoteTransferFile>[], message: '配對碼錯誤或未輸入 (HTTP 401)');
+      }
       if (resp.statusCode != 200) {
         return (ok: false, files: const <RemoteTransferFile>[], message: 'HTTP ${resp.statusCode}');
       }
@@ -648,6 +874,7 @@ class LanTransferService {
     required String baseUrl,
     required RemoteTransferFile remoteFile,
     required Directory destDir,
+    String pairingCode = '',
     bool preserveSubdirs = true,
   }) async {
     final cleanBase = _normalizeBaseUrl(baseUrl);
@@ -656,7 +883,14 @@ class LanTransferService {
     );
     final client = http.Client();
     try {
-      final resp = await client.send(http.Request('GET', url));
+      final req = http.Request('GET', url);
+      if (pairingCode.trim().isNotEmpty) {
+        req.headers['X-Pairing-Code'] = pairingCode.trim();
+      }
+      final resp = await client.send(req);
+      if (resp.statusCode == 401) {
+        return (ok: false, file: null, message: '配對碼錯誤或未輸入 (HTTP 401)');
+      }
       if (resp.statusCode != 200) {
         return (ok: false, file: null, message: '下載失敗 (HTTP ${resp.statusCode})');
       }
@@ -688,6 +922,7 @@ class LanTransferService {
     required String baseUrl,
     required List<RemoteTransferFile> files,
     required Directory destDir,
+    String pairingCode = '',
     bool preserveSubdirs = true,
     bool Function()? shouldCancel,
     void Function(int done, int total, String currentRel)? onProgress,
@@ -706,6 +941,7 @@ class LanTransferService {
         baseUrl: baseUrl,
         remoteFile: rf,
         destDir: destDir,
+        pairingCode: pairingCode,
         preserveSubdirs: preserveSubdirs,
       );
       if (res.ok && res.file != null) {
@@ -792,7 +1028,7 @@ class LanTransferService {
   h2{margin:0 0 10px;font-size:16px;color:#93c5fd}
   p{color:#9ca3af;font-size:13.5px;line-height:1.55;margin:4px 0 0}
   label{display:block;margin-top:12px;font-size:13.5px;font-weight:600}
-  select,input[type=file]{width:100%;margin-top:6px;padding:10px;border-radius:10px;border:1px solid #374151;background:#1d2432;color:#fff;box-sizing:border-box}
+  select,input[type=file],input[type=text]{width:100%;margin-top:6px;padding:10px;border-radius:10px;border:1px solid #374151;background:#1d2432;color:#fff;box-sizing:border-box}
   button{margin-top:12px;padding:10px 16px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
   button:hover{background:#1d4ed8}
   button.secondary{background:#0f766e}
@@ -813,14 +1049,17 @@ class LanTransferService {
 <div class="wrap">
   <div class="card">
     <h1>掌機模擬器 · Wi-Fi 雙向傳檔中心</h1>
-    <p>裝置：$_deviceLabel ｜ 支援「多個檔案」與「整個資料夾（含全部子資料夾）」高速互傳。</p>
-    <div id="connBadge" class="pill ok">連線檢測中...</div>
-    <label>① 上傳到本裝置的分類</label>
+    <p>裝置：$_deviceLabel ｜ 請先輸入對方「掌機模擬器」畫面上顯示的 6 位數一次性配對碼。</p>
+    <div class="row" style="margin-top:10px">
+      <input id="pinInput" type="text" maxlength="12" placeholder="輸入 6 位數配對碼" style="flex:1;margin-top:0;font-family:monospace;font-size:16px;letter-spacing:2px" />
+      <button style="margin-top:0" onclick="applyPin()">驗證配對碼</button>
+    </div>
+    <div id="connBadge" class="pill err">● 尚未驗證配對碼</div>
+    <label>① 上傳到本裝置的分類（基於安全考量已停用遠端上傳核心）</label>
     <select id="type">
       <option value="rom">遊戲 ROM 檔案（上傳後自動加入我的遊戲）</option>
       <option value="save">遊戲存檔 (.state / .srm)</option>
       <option value="bios">主機 BIOS 檔案</option>
-      <option value="core">Libretro 核心 (.so / .dll)</option>
     </select>
     <label>選項 A：選擇整個資料夾批次上傳（含全部子資料夾，最省時間）</label>
     <input id="folderFiles" type="file" webkitdirectory directory multiple />
@@ -838,11 +1077,10 @@ class LanTransferService {
         <option value="rom">本裝置遊戲 ROM</option>
         <option value="save">本裝置遊戲存檔</option>
         <option value="bios">本裝置 BIOS</option>
-        <option value="core">本裝置核心</option>
       </select>
       <button style="margin-top:0" onclick="loadFiles()">重新整理清單</button>
     </div>
-    <div id="fileList" style="margin-top:12px">載入中...</div>
+    <div id="fileList" style="margin-top:12px">請先輸入配對碼並按「驗證配對碼」。</div>
   </div>
 </div>
 <script>
@@ -853,15 +1091,41 @@ function escHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+function getPin() {
+  const inp = document.getElementById('pinInput');
+  return (inp ? inp.value : '').trim();
+}
+
+function authHeaders(extra) {
+  return Object.assign({ 'X-Pairing-Code': getPin() }, extra || {});
+}
+
+async function applyPin() {
+  const pin = getPin();
+  sessionStorage.setItem('he_wifi_pin', pin);
+  const ok = await checkConn();
+  if (ok) loadFiles();
+}
+
 async function checkConn() {
   const badge = document.getElementById('connBadge');
+  if (!getPin()) {
+    badge.className = 'pill err';
+    badge.textContent = '● 請輸入對方裝置顯示的 6 位數配對碼';
+    return false;
+  }
   try {
-    const res = await fetch('/api/info', { cache: 'no-store' });
+    const res = await fetch('/api/info', { cache: 'no-store', headers: authHeaders() });
     if (res.ok) {
       const info = await res.json();
       badge.className = 'pill ok';
-      badge.textContent = '● 已連線：' + (info.device || '掌機模擬器');
+      badge.textContent = '● 已驗證連線：' + (info.device || '掌機模擬器');
       return true;
+    }
+    if (res.status === 401) {
+      badge.className = 'pill err';
+      badge.textContent = '● 配對碼錯誤，請重新確認對方螢幕上的 6 位數配對碼';
+      return false;
     }
   } catch (_) {}
   badge.className = 'pill err';
@@ -869,24 +1133,30 @@ async function checkConn() {
   return false;
 }
 
-async function uploadOneWithRetry(url, file) {
+async function uploadOneWithRetry(baseUrl, file, rel, allowOverwrite) {
   let lastErr = '';
+  const url = allowOverwrite ? (baseUrl + '&overwrite=1') : baseUrl;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: authHeaders({
+          'Content-Type': 'application/octet-stream',
+          ...(allowOverwrite ? { 'X-Allow-Overwrite': '1' } : {})
+        }),
         body: file,
         cache: 'no-store'
       });
-      if (res.ok) return { ok: true, error: '' };
+      if (res.ok) return { ok: true, conflict: false, error: '' };
+      if (res.status === 409) return { ok: false, conflict: true, error: '檔案已存在' };
       lastErr = 'HTTP ' + res.status + ' ' + (await res.text());
+      if (res.status === 401 || res.status === 403) break;
     } catch (e) {
       lastErr = String(e);
       if (attempt < 2) await new Promise(r => setTimeout(r, 600));
     }
   }
-  return { ok: false, error: lastErr };
+  return { ok: false, conflict: false, error: lastErr };
 }
 
 async function uploadList(fileList) {
@@ -897,23 +1167,34 @@ async function uploadList(fileList) {
   if (!files.length) { st.textContent = '請先選擇檔案或資料夾。'; return; }
   const alive = await checkConn();
   if (!alive) {
-    st.textContent = '無法連線至手機／電腦伺服器！請確認接收端的「掌機模擬器」Wi-Fi 伺服器仍在運行、手機螢幕未熄滅，且未切換到其他 App。';
+    st.textContent = '尚未通過配對碼驗證或無法連線至伺服器！請先輸入正確的 6 位數配對碼。';
     return;
   }
   prog.style.display = 'block';
   prog.max = files.length;
   prog.value = 0;
-  let ok = 0, fail = 0;
+  let ok = 0, fail = 0, skipped = 0;
+  let overwriteAll = false;
   const failDetails = [];
   st.textContent = '準備上傳共 ' + files.length + ' 個檔案...\\n';
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     const rel = f.webkitRelativePath && f.webkitRelativePath.length ? f.webkitRelativePath : f.name;
-    st.textContent = '上傳中 (' + (i + 1) + '/' + files.length + ')：' + rel + '\\n已成功：' + ok + '，失敗：' + fail;
-    const url = '/upload?type=' + encodeURIComponent(type) +
+    st.textContent = '上傳中 (' + (i + 1) + '/' + files.length + ')：' + rel + '\\n已成功：' + ok + '，略過：' + skipped + '，失敗：' + fail;
+    const baseUrl = '/upload?type=' + encodeURIComponent(type) +
       '&name=' + encodeURIComponent(f.name) +
       '&rel=' + encodeURIComponent(rel);
-    const r = await uploadOneWithRetry(url, f);
+    let r = await uploadOneWithRetry(baseUrl, f, rel, overwriteAll);
+    if (r.conflict) {
+      const okOverwrite = window.confirm('目標裝置已存在「' + rel + '」，是否覆蓋既有檔案？\\n（按「取消」略過此檔案）');
+      if (okOverwrite) {
+        r = await uploadOneWithRetry(baseUrl, f, rel, true);
+      } else {
+        skipped++;
+        prog.value = i + 1;
+        continue;
+      }
+    }
     if (r.ok) ok++;
     else {
       fail++;
@@ -921,7 +1202,7 @@ async function uploadList(fileList) {
     }
     prog.value = i + 1;
   }
-  let summary = '全部上傳完成！共 ' + files.length + ' 個檔案（成功 ' + ok + '，失敗 ' + fail + '）。';
+  let summary = '全部上傳完成！共 ' + files.length + ' 個檔案（成功 ' + ok + '，略過 ' + skipped + '，失敗 ' + fail + '）。';
   if (failDetails.length) {
     summary += '\\n失敗原因（前幾筆）：\\n' + failDetails.join('\\n');
   }
@@ -933,6 +1214,7 @@ async function uploadList(fileList) {
 async function downloadFolderByIdx(idx) {
   const folderKey = idx < 0 ? '__ALL__' : folderKeys[idx];
   const type = document.getElementById('browseType').value;
+  const pin = getPin();
   const items = currentFiles.filter(f => {
     const slash = f.rel.lastIndexOf('/');
     const fk = slash > 0 ? f.rel.substring(0, slash) : '';
@@ -940,7 +1222,9 @@ async function downloadFolderByIdx(idx) {
   });
   for (const f of items) {
     const a = document.createElement('a');
-    a.href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
+    a.href = '/download?type=' + encodeURIComponent(type) +
+      '&rel=' + encodeURIComponent(f.rel) +
+      '&token=' + encodeURIComponent(pin);
     a.download = f.name;
     document.body.appendChild(a);
     a.click();
@@ -952,9 +1236,17 @@ async function downloadFolderByIdx(idx) {
 async function loadFiles() {
   const type = document.getElementById('browseType').value;
   const box = document.getElementById('fileList');
+  const pin = getPin();
+  if (!pin) {
+    box.textContent = '請先在上方輸入 6 位數配對碼並按「驗證配對碼」。';
+    return;
+  }
   box.textContent = '讀取清單中...';
   try {
-    const res = await fetch('/api/files?type=' + encodeURIComponent(type), { cache: 'no-store' });
+    const res = await fetch('/api/files?type=' + encodeURIComponent(type), {
+      cache: 'no-store',
+      headers: authHeaders()
+    });
     if (!res.ok) {
       box.textContent = '讀取失敗 (HTTP ' + res.status + '): ' + (await res.text());
       return;
@@ -980,7 +1272,9 @@ async function loadFiles() {
       html += '<div class="folder-hdr"><span>' + label + '</span><button onclick="downloadFolderByIdx(' + idx + ')">下載整個資料夾</button></div>';
       html += arr.map(f => {
         const kb = f.size < 1048576 ? (f.size / 1024).toFixed(1) + ' KB' : (f.size / 1048576).toFixed(1) + ' MB';
-        const href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
+        const href = '/download?type=' + encodeURIComponent(type) +
+          '&rel=' + encodeURIComponent(f.rel) +
+          '&token=' + encodeURIComponent(pin);
         return '<div class="file-item"><span>' + escHtml(f.rel) + ' (' + kb + ')</span><a href="' + href + '">下載</a></div>';
       }).join('');
     });
@@ -989,9 +1283,15 @@ async function loadFiles() {
     box.textContent = '讀取失敗（請確認手機螢幕未休眠、掌機模擬器 Wi-Fi 伺服器未關閉）：' + e;
   }
 }
-checkConn();
-loadFiles();
-setInterval(checkConn, 5000);
+
+const savedPin = sessionStorage.getItem('he_wifi_pin');
+if (savedPin) {
+  document.getElementById('pinInput').value = savedPin;
+  checkConn().then(ok => { if (ok) loadFiles(); });
+} else {
+  checkConn();
+}
+setInterval(() => { if (getPin()) checkConn(); }, 5000);
 </script>
 </body>
 </html>

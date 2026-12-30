@@ -37,6 +37,9 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
   final FocusNode _keyboardFocus = FocusNode();
   Timer? _frameTimer;
   Timer? _turboTimer;
+  Timer? _sramAutoSaveTimer;
+  bool _exiting = false;
+  bool _sramFlushedOnExit = false;
 
   bool _isPaused = false;
   bool _isMuted = false;
@@ -116,11 +119,21 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!_usingNativeCore) return;
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      widget.controller.ffiService.setAudioPaused(true);
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      if (_usingNativeCore) {
+        widget.controller.ffiService.setAudioPaused(true);
+      }
+      if (_bootErrorMessage == null) {
+        // Synchronously flush SRAM to a temp file and atomically replace before OS kills process.
+        unawaited(_flushSram(syncToCloud: true));
+      }
     } else if (state == AppLifecycleState.resumed) {
-      widget.controller.ffiService.setAudioPaused(_isPaused);
+      if (_usingNativeCore) {
+        widget.controller.ffiService.setAudioPaused(_isPaused);
+      }
     }
   }
 
@@ -202,6 +215,12 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     );
     _frameTimer?.cancel();
     _frameTimer = Timer.periodic(const Duration(milliseconds: 16), (_) => _onTick());
+    _sramAutoSaveTimer?.cancel();
+    _sramAutoSaveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!_isPaused && _bootErrorMessage == null && !_exiting) {
+        unawaited(_flushSram(syncToCloud: false));
+      }
+    });
   }
 
   void _applyGameCheats() {
@@ -429,25 +448,114 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     }
   }
 
+  Uint8List? _writeSramAtomicallySync() {
+    if (_bootErrorMessage != null) return null;
+    final target = widget.controller.getLocalSaveFile(
+      widget.game.consoleId,
+      widget.game.romHash,
+      SaveSlotRecord.sramSlot,
+    );
+    target.parent.createSync(recursive: true);
+    final tmp = File('${target.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
+    try {
+      if (_usingNativeCore) {
+        final ok = widget.controller.ffiService.saveSram(tmp.path);
+        if (!ok || !tmp.existsSync() || tmp.lengthSync() == 0) {
+          if (tmp.existsSync()) tmp.deleteSync();
+          return null;
+        }
+      } else {
+        final demoBytes = Uint8List.fromList(utf8.encode(jsonEncode({
+          'x': _shipX,
+          'y': _shipY,
+          'score': _score,
+          'tick': _tick,
+          'savedAt': DateTime.now().toIso8601String(),
+        })));
+        tmp.writeAsBytesSync(demoBytes, flush: true);
+      }
+      final bytes = tmp.readAsBytesSync();
+      try {
+        if (Platform.isWindows && target.existsSync()) {
+          target.deleteSync();
+        }
+        tmp.renameSync(target.path);
+      } catch (_) {
+        target.writeAsBytesSync(bytes, flush: true);
+        if (tmp.existsSync()) tmp.deleteSync();
+      }
+      return bytes;
+    } catch (_) {
+      try {
+        if (tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  Future<void> _flushSram({required bool syncToCloud}) async {
+    final bytes = _writeSramAtomicallySync();
+    if (bytes == null || bytes.isEmpty) return;
+    try {
+      await widget.controller.saveDualCopy(
+        game: widget.game,
+        slotIndex: SaveSlotRecord.sramSlot,
+        stateBytes: bytes,
+        syncToCloud: syncToCloud,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _saveAndExit() async {
+    if (_exiting) return;
+    _exiting = true;
+    if (_bootErrorMessage == null) {
+      final bytes = _writeSramAtomicallySync();
+      _sramFlushedOnExit = true;
+      if (bytes != null && bytes.isNotEmpty) {
+        // Persist local metadata & trigger mirror/Drive sync without freezing Back navigation on network I/O
+        unawaited(
+          widget.controller.saveDualCopy(
+            game: widget.game,
+            slotIndex: SaveSlotRecord.sramSlot,
+            stateBytes: bytes,
+            syncToCloud: true,
+          ),
+        );
+      }
+    }
+    if (mounted) Navigator.of(context).pop();
+  }
+
   Future<void> _saveToSlot(int slotIndex) async {
     if (_bootErrorMessage != null) return;
     Uint8List stateBytes;
     if (_usingNativeCore) {
-      final tmp = widget.controller
+      final target = widget.controller
           .getLocalSaveFile(widget.game.consoleId, widget.game.romHash, slotIndex);
-      await tmp.parent.create(recursive: true);
-      final ok = slotIndex == SaveSlotRecord.sramSlot
-          ? widget.controller.ffiService.saveSram(tmp.path)
-          : widget.controller.ffiService.saveState(tmp.path);
-      if (!ok || !await tmp.exists()) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('此核心暫不支援即時存檔或寫入失敗')),
-          );
+      await target.parent.create(recursive: true);
+      final tmp = File('${target.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
+      try {
+        final ok = slotIndex == SaveSlotRecord.sramSlot
+            ? widget.controller.ffiService.saveSram(tmp.path)
+            : widget.controller.ffiService.saveState(tmp.path);
+        if (!ok || !await tmp.exists() || await tmp.length() == 0) {
+          if (await tmp.exists()) await tmp.delete();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('此核心暫不支援即時存檔或寫入失敗')),
+            );
+          }
+          return;
         }
+        stateBytes = await tmp.readAsBytes();
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
         return;
       }
-      stateBytes = await tmp.readAsBytes();
     } else {
       stateBytes = Uint8List.fromList(utf8.encode(jsonEncode({
         'x': _shipX,
@@ -528,13 +636,6 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
 
   Future<void> _quickSave() => _saveToSlot(SaveSlotRecord.quickSlot);
   Future<void> _quickLoad() => _loadFromSlot(SaveSlotRecord.quickSlot);
-
-  Future<void> _saveAndExit() async {
-    if (_bootErrorMessage == null) {
-      await _saveToSlot(SaveSlotRecord.sramSlot);
-    }
-    if (mounted) Navigator.pop(context);
-  }
 
   void _openQuickMenu() {
     setState(() => _isPaused = true);
@@ -1098,6 +1199,11 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     widget.controller.netplayService.onReceiveStateSync = null;
     _frameTimer?.cancel();
     _turboTimer?.cancel();
+    _sramAutoSaveTimer?.cancel();
+    if (!_sramFlushedOnExit && _bootErrorMessage == null) {
+      _writeSramAtomicallySync();
+      _sramFlushedOnExit = true;
+    }
     _nativeFrameImage?.dispose();
     _keyboardFocus.dispose();
     if (_usingNativeCore) {
@@ -1111,23 +1217,30 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
   Widget build(BuildContext context) {
     final cfg = widget.controller.getPadConfig(widget.game.consoleId);
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: KeyboardListener(
-        focusNode: _keyboardFocus,
-        autofocus: true,
-        onKeyEvent: _handleHardwareKey,
-        child: SafeArea(
-          child: _bootErrorMessage != null
-              ? _buildBootErrorPanel(context)
-              : OrientationBuilder(
-                  builder: (context, orientation) {
-                    if (orientation == Orientation.portrait) {
-                      return _buildPortraitHandheldLayout(cfg);
-                    }
-                    return _buildLandscapeFullscreenLayout(cfg);
-                  },
-                ),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        await _saveAndExit();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: KeyboardListener(
+          focusNode: _keyboardFocus,
+          autofocus: true,
+          onKeyEvent: _handleHardwareKey,
+          child: SafeArea(
+            child: _bootErrorMessage != null
+                ? _buildBootErrorPanel(context)
+                : OrientationBuilder(
+                    builder: (context, orientation) {
+                      if (orientation == Orientation.portrait) {
+                        return _buildPortraitHandheldLayout(cfg);
+                      }
+                      return _buildLandscapeFullscreenLayout(cfg);
+                    },
+                  ),
+          ),
         ),
       ),
     );
