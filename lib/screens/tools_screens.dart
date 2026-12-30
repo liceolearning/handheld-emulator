@@ -47,8 +47,10 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
     unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
     _gamepadSub = GamepadInputService.instance.events.listen((ev) {
       if (!mounted || !ev.down || _listeningActionKey == null) return;
+      final targetAction = _listeningActionKey!;
       setState(() {
-        _profile.actionToGamepadButton[_listeningActionKey!] = ev.button;
+        _profile.actionToGamepadButton.removeWhere((k, v) => k != targetAction && v == ev.button);
+        _profile.actionToGamepadButton[targetAction] = ev.button;
         _listeningActionKey = null;
       });
     });
@@ -390,12 +392,16 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
         autofocus: true,
         onKeyEvent: (event) {
           if (_listeningActionKey != null && event is KeyDownEvent) {
+            final targetAction = _listeningActionKey!;
             final padBtn = GamepadInputService.buttonFromFlutterKey(event.logicalKey);
             setState(() {
               if (padBtn != null) {
-                _profile.actionToGamepadButton[_listeningActionKey!] = padBtn;
+                _profile.actionToGamepadButton.removeWhere((k, v) => k != targetAction && v == padBtn);
+                _profile.actionToGamepadButton[targetAction] = padBtn;
               } else {
-                _profile.actionToKeyId[_listeningActionKey!] = event.logicalKey.keyId;
+                final keyId = event.logicalKey.keyId;
+                _profile.actionToKeyId.removeWhere((k, v) => k != targetAction && v == keyId);
+                _profile.actionToKeyId[targetAction] = keyId;
               }
               _listeningActionKey = null;
             });

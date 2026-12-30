@@ -489,10 +489,16 @@ struct HostState {
     uint32_t character;
     uint16_t modifiers;
   };
+  struct RepressState {
+    bool pending = false;
+    uint32_t character = 0;
+    bool released = false;
+  };
   std::unordered_map<uint32_t, bool> key_down;
   std::deque<QueuedKeyEvent> key_event_queue;
   std::unordered_map<uint32_t, int32_t> key_hold_frames;
   std::unordered_map<uint32_t, bool> key_release_pending;
+  std::unordered_map<uint32_t, RepressState> key_repress_pending;
   int16_t mouse_dx = 0;
   int16_t mouse_dy = 0;
   int32_t mouse_left = 0;
@@ -900,22 +906,37 @@ void clear_keyboard_state_locked() {
   g_host.key_event_queue.clear();
   g_host.key_hold_frames.clear();
   g_host.key_release_pending.clear();
+  g_host.key_repress_pending.clear();
 }
 
 void enqueue_single_key_locked(bool down, uint32_t retro_keycode, uint32_t character) {
   if (down) {
-    g_host.key_release_pending[retro_keycode] = false;
     if (!g_host.key_down[retro_keycode]) {
+      g_host.key_release_pending[retro_keycode] = false;
+      g_host.key_repress_pending[retro_keycode] = {};
       g_host.key_down[retro_keycode] = true;
       // Hold every key press for at least 4 emulated frames (~66 ms) so DOS BIOS
       // INT 16h / IRQ1 keyboard polling & DOS/V TSR drivers never drop quick taps.
       g_host.key_hold_frames[retro_keycode] = 4;
       g_host.key_event_queue.push_back(
           {true, retro_keycode, character, current_key_modifiers_locked()});
+    } else if (g_host.key_release_pending[retro_keycode]) {
+      // Rapid double-tap while Tap 1 is finishing its minimum hold window:
+      // finish Tap 1 on the next frame (letting DOSBox-Pure clear 0x01->0x00),
+      // then emit Tap 2 on the following frame.
+      g_host.key_repress_pending[retro_keycode] = {true, character, false};
+      if (g_host.key_hold_frames[retro_keycode] > 1) {
+        g_host.key_hold_frames[retro_keycode] = 1;
+      }
     } else if (g_host.key_hold_frames[retro_keycode] < 2) {
       g_host.key_hold_frames[retro_keycode] = 2;
     }
   } else {
+    auto rp = g_host.key_repress_pending.find(retro_keycode);
+    if (rp != g_host.key_repress_pending.end() && rp->second.pending) {
+      rp->second.released = true;
+      return;
+    }
     if (g_host.key_down[retro_keycode]) {
       if (g_host.key_hold_frames[retro_keycode] > 0) {
         g_host.key_release_pending[retro_keycode] = true;
@@ -939,6 +960,22 @@ void flush_keyboard_before_run_locked() {
 }
 
 void tick_keyboard_after_run_locked() {
+  // 1. Trigger any deferred Tap-2 re-press AFTER a full retro_run() has processed KEY_UP.
+  for (auto &rp : g_host.key_repress_pending) {
+    const uint32_t keycode = rp.first;
+    if (rp.second.pending && !g_host.key_down[keycode]) {
+      const uint32_t ch = rp.second.character;
+      const bool already_released = rp.second.released;
+      rp.second = {};
+      g_host.key_down[keycode] = true;
+      g_host.key_hold_frames[keycode] = 4;
+      g_host.key_release_pending[keycode] = already_released;
+      g_host.key_event_queue.push_back(
+          {true, keycode, ch, current_key_modifiers_locked()});
+    }
+  }
+
+  // 2. Count down active key hold windows and emit KEY_UP cleanly once elapsed.
   if (g_host.key_hold_frames.empty()) return;
   std::vector<uint32_t> to_release;
   for (auto &kv : g_host.key_hold_frames) {

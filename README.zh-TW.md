@@ -1,4 +1,4 @@
-# 掌機模擬器 (Handheld Emulator) v2.4.5 繁體中文說明書
+# 掌機模擬器 (Handheld Emulator) v2.4.6 繁體中文說明書
 
 > **語言 / Language**：**繁體中文 (README.zh-TW.md)** | [English (README.md)](./README.md)
 
@@ -10,6 +10,13 @@
 - **本機＋Google 雲端硬碟雙份存檔**：支援免 OAuth ZIP 備份還原、免 OAuth 同步資料夾鏡像，以及 Google Drive API 直接同步。
 
 ---
+
+## v2.4.6 深度程式碼審查與完善亮點（承接 v2.4.5）
+
+1. **嚴格 MS-DOS 8.3 檔名相容（`HE_BOOT.BAT`）**：將 DOS／DOSV 自動啟動檔改為標準 8.3 大寫檔名 `HE_BOOT.BAT`（7＋3 字元），避免 DOSBox-SVN／DOSBox-core／DOSBox-X 因長檔名截斷為 `~1.BAT` 導致啟動失敗。
+2. **原生 C++ 鍵盤連點雙擊不漏鍵**：修復快速連按同一鍵（如 `11`、`AA`、`Backspace` 連按）於最小按住 4 影格期間遭合併吞鍵的問題，強制將第 1 次放開與第 2 次按下分離於不同 `retro_run` 影格，讓 DOSBox-Pure 100% 接收每次連擊。
+3. **Windows 11 與 OTG 實體鍵盤直通 DOS／電腦遊戲**：在 DOS／懷舊電腦遊戲中直接以實體鍵盤打字（`A–Z`、`0–9`、`ESC`、`Y`、`N`、`Enter`、`Space`、`F1–F10`、方向鍵直通核心，`F12` 開啟快捷選單）。
+4. **手把綁定去重與防卡鍵強化**：於按鍵映射頁改綁手把／鍵盤按鍵時自動清除舊衝突綁定；Android 切換背景（`onPause`）自動釋放按住的類比搖桿／扳機狀態；連按一鍵大招（如 R1）改為序列防護，避免並發修改按鍵遮罩。
 
 ## v2.4.5 更新亮點（羅技 F310 完整支援、一鍵大招綁定手把、DOS／DOSV 日文遊戲修正）
 
@@ -66,13 +73,13 @@
 ## Windows 11 電腦版新手執行教學（`build_win11.bat`）
 
 ### 新手免安裝開發工具（直接執行雲端編譯版 EXE）
-1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.5-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.5` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
+1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.6-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.6` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
 2. **VC++ 執行元件說明**：v2.4.3 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 3. 之後只要把整個 `dist_win11`（或解壓後的資料夾）複製到另外 3 台 Win11 電腦，即可全部免安裝直接執行。
 
-### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.5-src.zip`）
+### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.6-src.zip`）
 1. 安裝 [Flutter SDK for Windows](https://docs.flutter.dev/get-started/install/windows)（解壓至 `C:\flutter`）與免費版 [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/)（勾選「使用 C++ 的桌面開發」）。
-2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.5-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
+2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.6-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
 
 ---
 

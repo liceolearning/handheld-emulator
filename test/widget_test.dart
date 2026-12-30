@@ -1164,13 +1164,14 @@ void main() {
 
       // Test DOSBox-SVN / DOSBox-core (no zip support, supports exe|com|bat|conf)
       final svnBoot = controller.prepareRomPathForCore(dosvGame, 'exe|com|bat|conf');
-      expect(p.basename(svnBoot).toLowerCase(), '_he_dosv_boot.bat');
+      expect(p.basename(svnBoot), 'HE_BOOT.BAT');
+      expect(p.basenameWithoutExtension(svnBoot).length, lessThanOrEqualTo(8));
       final batBody = File(svnBoot).readAsStringSync();
       expect(batBody, contains('DOSJP.COM\r\nTAIKOU2.EXE\r\n'));
 
-      // Test DOSBox-Pure (supports zip|exe|com|bat) -> also wraps DOS/V TSR + EXE into _he_dosv_boot.bat
+      // Test DOSBox-Pure (supports zip|exe|com|bat) -> also wraps DOS/V TSR + EXE into HE_BOOT.BAT
       final pureBoot = controller.prepareRomPathForCore(dosvGame, 'zip|dosz|exe|com|bat|conf');
-      expect(p.basename(pureBoot).toLowerCase(), '_he_dosv_boot.bat');
+      expect(p.basename(pureBoot), 'HE_BOOT.BAT');
 
       // Case B: ZIP that ALREADY has PLAY.BAT calling DOSJP.COM -> DOSBox-SVN picks PLAY.BAT (not DOSJP.COM!)
       final dosvBatArchive = Archive()
@@ -1188,6 +1189,13 @@ void main() {
       );
       final svnBatBoot = controller.prepareRomPathForCore(dosvBatGame, 'exe|com|bat|conf');
       expect(p.basename(svnBatBoot).toUpperCase(), 'PLAY.BAT');
+
+      // Verify RetroKey.fromFlutterKey direct physical keyboard mapping for Win11 / OTG DOS games
+      expect(RetroKey.fromFlutterKey(LogicalKeyboardKey.keyY), (121, 121));
+      expect(RetroKey.fromFlutterKey(LogicalKeyboardKey.escape), (RetroKey.escape, 27));
+      expect(RetroKey.fromFlutterKey(LogicalKeyboardKey.enter), (RetroKey.enter, 13));
+      expect(RetroKey.fromFlutterKey(LogicalKeyboardKey.arrowUp), (RetroKey.up, 0));
+      expect(RetroKey.fromFlutterKey(LogicalKeyboardKey.f1), (RetroKey.f1, 0));
     });
   });
 }

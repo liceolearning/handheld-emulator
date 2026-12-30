@@ -1,7 +1,7 @@
 import 'dart:ffi' as ffi;
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
+import 'package:flutter/services.dart';
 
 // Standard Libretro Joypad button bit indices
 class RetroButton {
@@ -147,6 +147,60 @@ class RetroKey {
       return String.fromCharCode(code).toUpperCase();
     }
     return 'Key#$code';
+  }
+
+  /// Maps a Flutter physical/logical keyboard key to `(retroKeyCode, asciiChar)`
+  /// for direct typing in DOS / Retro PC cores on Windows 11 and Android OTG keyboards.
+  static (int, int)? fromFlutterKey(LogicalKeyboardKey key) {
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+      return (enter, 13);
+    }
+    if (key == LogicalKeyboardKey.space) return (space, 32);
+    if (key == LogicalKeyboardKey.escape) return (escape, 27);
+    if (key == LogicalKeyboardKey.tab) return (tab, 9);
+    if (key == LogicalKeyboardKey.backspace) return (backspace, 8);
+    if (key == LogicalKeyboardKey.delete) return (delete, 127);
+    if (key == LogicalKeyboardKey.arrowUp) return (up, 0);
+    if (key == LogicalKeyboardKey.arrowDown) return (down, 0);
+    if (key == LogicalKeyboardKey.arrowLeft) return (left, 0);
+    if (key == LogicalKeyboardKey.arrowRight) return (right, 0);
+    if (key == LogicalKeyboardKey.shiftLeft) return (lshift, 0);
+    if (key == LogicalKeyboardKey.shiftRight) return (rshift, 0);
+    if (key == LogicalKeyboardKey.controlLeft || key == LogicalKeyboardKey.controlRight) {
+      return (lctrl, 0);
+    }
+    if (key == LogicalKeyboardKey.altLeft || key == LogicalKeyboardKey.altRight) {
+      return (lalt, 0);
+    }
+    if (key == LogicalKeyboardKey.f1) return (f1, 0);
+    if (key == LogicalKeyboardKey.f2) return (f2, 0);
+    if (key == LogicalKeyboardKey.f3) return (f3, 0);
+    if (key == LogicalKeyboardKey.f4) return (f4, 0);
+    if (key == LogicalKeyboardKey.f5) return (f5, 0);
+    if (key == LogicalKeyboardKey.f6) return (f6, 0);
+    if (key == LogicalKeyboardKey.f7) return (f7, 0);
+    if (key == LogicalKeyboardKey.f8) return (f8, 0);
+    if (key == LogicalKeyboardKey.f9) return (f9, 0);
+    if (key == LogicalKeyboardKey.f10) return (f10, 0);
+    if (key == LogicalKeyboardKey.f11) return (f11, 0);
+    if (key == LogicalKeyboardKey.f12) return (f12, 0);
+    if (key == LogicalKeyboardKey.minus) return (minus, 45);
+    if (key == LogicalKeyboardKey.equal) return (equals, 61);
+    if (key == LogicalKeyboardKey.slash) return (47, 47);
+    if (key == LogicalKeyboardKey.period) return (46, 46);
+    if (key == LogicalKeyboardKey.comma) return (44, 44);
+    if (key == LogicalKeyboardKey.semicolon) return (59, 59);
+    if (key == LogicalKeyboardKey.colon) return (58, 58);
+    if (key == LogicalKeyboardKey.backslash) return (92, 92);
+
+    final label = key.keyLabel;
+    if (label.length == 1) {
+      final lower = label.toLowerCase().codeUnitAt(0);
+      if ((lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57)) {
+        return (lower, lower);
+      }
+    }
+    return null;
   }
 }
 

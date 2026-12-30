@@ -453,14 +453,17 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     }
   }
 
+  int _macroRunToken = 0;
+
   Future<void> _triggerRawButtonSequence(List<int> buttonIds, int intervalMs) async {
+    final token = ++_macroRunToken;
     final stepDelay = intervalMs.clamp(25, 300);
     for (final btn in buttonIds) {
-      if (!mounted) return;
+      if (!mounted || token != _macroRunToken) return;
       _joypadMask |= (1 << btn);
       await Future<void>.delayed(Duration(milliseconds: stepDelay));
-      if (!mounted) return;
       _joypadMask &= ~(1 << btn);
+      if (!mounted || token != _macroRunToken) return;
       await Future<void>.delayed(const Duration(milliseconds: 16));
     }
   }
@@ -1212,6 +1215,8 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
 
   /// Resolves physical keyboard & Bluetooth/USB gamepad input using the game's
   /// per-game override profile if enabled, otherwise the shared global profile.
+  /// For DOS / Retro PC cores, physical keyboard typing forwards directly into the core
+  /// (with F12 opening the Quick Menu) so Windows 11 & OTG keyboards work naturally.
   void _handleHardwareKey(KeyEvent event) {
     final isDown = event is KeyDownEvent;
     final isUp = event is KeyUpEvent;
@@ -1221,6 +1226,22 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     if (padBtn != null) {
       _handleGamepadButton(padBtn, isDown);
       return;
+    }
+
+    if (_isComputerOrDos) {
+      if (event.logicalKey == LogicalKeyboardKey.f12) {
+        if (isDown) _openQuickMenu();
+        return;
+      }
+      final mapped = RetroKey.fromFlutterKey(event.logicalKey);
+      if (mapped != null) {
+        widget.controller.ffiService.sendKey(
+          isDown,
+          mapped.$1,
+          character: isDown ? mapped.$2 : 0,
+        );
+        return;
+      }
     }
 
     final profile = widget.controller.resolveControlProfile(widget.game.romHash);

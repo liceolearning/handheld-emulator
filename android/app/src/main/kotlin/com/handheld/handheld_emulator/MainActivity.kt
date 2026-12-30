@@ -39,6 +39,23 @@ class MainActivity : FlutterActivity() {
         applyNativeOrientation(currentOrientationMode)
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (axisButtonStates.isNotEmpty()) {
+            val held = axisButtonStates.filterValues { it }.keys.toList()
+            axisButtonStates.clear()
+            for (btn in held) {
+                emitGamepadEvent(
+                    button = btn,
+                    down = false,
+                    keyCode = -1,
+                    label = "AXIS_${btn.uppercase()}_RELEASE",
+                    deviceName = "Gamepad"
+                )
+            }
+        }
+    }
+
     private fun applyNativeOrientation(mode: String) {
         currentOrientationMode = mode
         requestedOrientation = when (mode) {

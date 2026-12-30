@@ -738,6 +738,7 @@ class AppController extends ChangeNotifier {
 
   static bool _isDosUtility(String fileNameLower) =>
       _dosUtilityNames.contains(fileNameLower) ||
+      fileNameLower == 'he_boot.bat' ||
       fileNameLower.startsWith('_he_') ||
       fileNameLower.startsWith('uninst') ||
       fileNameLower.startsWith('setup') ||
@@ -750,7 +751,7 @@ class AppController extends ChangeNotifier {
   /// 2. Launching the game `.EXE` without loading `DOSJP.COM` first (renders `XXXXXXXX`).
   ///
   /// If a DOS/V TSR driver (e.g. `DOSJP.COM`) coexists with a main game executable
-  /// and no `.bat` invokes both, generates `_he_dosv_boot.bat` (CRLF) in that
+  /// and no `.bat` invokes both, generates strict 8.3 `HE_BOOT.BAT` (CRLF) in that
   /// directory to load the TSR first and then launch the game automatically.
   static String? resolveDosExtractedBootPath(
     List<File> files,
@@ -777,7 +778,7 @@ class AppController extends ChangeNotifier {
       return _isDosTsrDriver(base);
     }).toList();
 
-    // Collect candidate game .bat files (excluding setup/install/_he_*)
+    // Collect candidate game .bat files (excluding setup/install/_he_*/he_boot.bat)
     final batFiles = existing.where((f) {
       final base = p.basename(f.path).toLowerCase();
       return base.endsWith('.bat') && !_isDosUtility(base);
@@ -855,7 +856,16 @@ class AppController extends ChangeNotifier {
       if (launchTarget != null) {
         final targetBase = p.basename(launchTarget.path);
         final isBatTarget = targetBase.toLowerCase().endsWith('.bat');
-        final autoBat = File(p.join(tsrDir, '_he_dosv_boot.bat'));
+        // Clean up any legacy non-8.3 launcher from v2.4.5 if present
+        final legacyBat = File(p.join(tsrDir, '_he_dosv_boot.bat'));
+        if (legacyBat.existsSync()) {
+          try {
+            legacyBat.deleteSync();
+          } catch (_) {}
+        }
+        // Strict MS-DOS 8.3 uppercase filename (7 + 3 chars) so DOSBox-SVN / DOSBox-core / DOSBox-X
+        // never truncate the launcher name to ~1.BAT.
+        final autoBat = File(p.join(tsrDir, 'HE_BOOT.BAT'));
         final script = '@echo off\r\n'
             '$tsrBase\r\n'
             '${isBatTarget ? 'call $targetBase' : targetBase}\r\n';
