@@ -176,6 +176,15 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                             label: Text('管理／下載全部核心 (${sys.availableCores.length})'),
                           ),
                           OutlinedButton.icon(
+                            onPressed: () => showBatchWifiCoverDownloadDialog(
+                              context,
+                              widget.controller,
+                              consoleId: sys.id,
+                            ),
+                            icon: const Icon(Icons.wifi_rounded, size: 18),
+                            label: const Text('Wi-Fi 一鍵下載縮圖'),
+                          ),
+                          OutlinedButton.icon(
                             onPressed: () {
                               Navigator.push(
                                 context,
@@ -272,6 +281,8 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                                       context, widget.controller, g);
                                 case 'rename':
                                   await showRenameGameDialog(context, widget.controller, g);
+                                case 'rename_file':
+                                  await showRenameGameFileDialog(context, widget.controller, g);
                                 case 'controls':
                                   await Navigator.push(
                                     context,
@@ -293,6 +304,11 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                               const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
                               const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
                               PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
+                              if (!g.isBuiltInDemo)
+                                const PopupMenuItem(
+                                  value: 'rename_file',
+                                  child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
+                                ),
                               PopupMenuItem(
                                   value: 'controls', child: Text(s.t('per_game_controls'))),
                               PopupMenuItem(

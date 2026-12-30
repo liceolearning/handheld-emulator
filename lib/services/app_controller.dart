@@ -910,6 +910,77 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Renames the actual game ROM file on disk (preserving its file extension by default),
+  /// updates [game.romPath], and optionally syncs [game.title] while keeping [game.romHash],
+  /// local/cloud saves, core selection, and cover thumbnail intact.
+  Future<({bool ok, String message})> renameGameFile(
+    GameEntry game,
+    String newFileNameRaw, {
+    bool preserveExtension = true,
+    bool alsoSyncTitle = true,
+  }) async {
+    if (game.isBuiltInDemo) {
+      return (ok: false, message: '內建測試畫面沒有實體 ROM 檔案可改名');
+    }
+    final oldFile = File(game.romPath);
+    if (!await oldFile.exists()) {
+      return (ok: false, message: '找不到本機 ROM 檔案：${game.romPath}');
+    }
+    final trimmed = newFileNameRaw.trim();
+    if (trimmed.isEmpty) {
+      return (ok: false, message: '新檔案名稱不可為空白');
+    }
+    if (trimmed.contains('/') ||
+        trimmed.contains('\\') ||
+        RegExp(r'[<>:"|?*\x00-\x1F]').hasMatch(trimmed)) {
+      return (ok: false, message: '檔案名稱不可包含 / \\ : * ? " < > | 等無效字元');
+    }
+
+    final oldExt = p.extension(oldFile.path);
+    var targetBaseName = trimmed;
+    if (preserveExtension && oldExt.isNotEmpty) {
+      if (!targetBaseName.toLowerCase().endsWith(oldExt.toLowerCase())) {
+        targetBaseName = '$targetBaseName$oldExt';
+      }
+    }
+
+    final targetPath = p.join(oldFile.parent.path, targetBaseName);
+    if (targetPath == oldFile.path) {
+      return (ok: true, message: '檔案名稱未變更：$targetBaseName');
+    }
+    if (await File(targetPath).exists() &&
+        targetPath.toLowerCase() != oldFile.path.toLowerCase()) {
+      return (ok: false, message: '相同資料夾內已存在「$targetBaseName」，請換一個檔名');
+    }
+
+    try {
+      await oldFile.rename(targetPath);
+    } catch (e) {
+      // Fallback for cross-volume or case-only renames on case-insensitive filesystems
+      try {
+        final tmpPath = '${oldFile.path}.he_rename_tmp';
+        await oldFile.rename(tmpPath);
+        await File(tmpPath).rename(targetPath);
+      } catch (e2) {
+        return (ok: false, message: '修改遊戲檔案名稱失敗：$e2');
+      }
+    }
+
+    game.romPath = targetPath;
+    if (alsoSyncTitle) {
+      final newTitle = p.basenameWithoutExtension(targetBaseName).trim();
+      if (newTitle.isNotEmpty) {
+        game.title = newTitle;
+        for (final s in saveSlots.where((x) => x.gameHash == game.romHash)) {
+          s.gameTitle = newTitle;
+        }
+      }
+    }
+    await _saveMetadata();
+    notifyListeners();
+    return (ok: true, message: '已修改遊戲檔案名稱為：$targetBaseName');
+  }
+
   Future<void> deleteGame(
     GameEntry game, {
     bool deleteRomFile = false,
@@ -1610,6 +1681,9 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Checks whether the device is connected to Wi-Fi (or Ethernet on Windows).
+  Future<bool> isWifiConnected() => pcTranslationService.isWifiOrLanConnected();
+
   /// Auto-fetches official boxart or gameplay screenshot from Libretro Thumbnails CDN
   /// (`https://thumbnails.libretro.com/`) and caches it locally in `coversDir`.
   Future<({bool ok, String message})> autoFetchGameCoverFromLibretro(
@@ -1623,22 +1697,35 @@ class AppController extends ChangeNotifier {
     final baseRaw = (customQuery != null && customQuery.trim().isNotEmpty)
         ? customQuery.trim()
         : game.title.trim();
-    // Libretro replaces illegal filename characters with '_'
-    final cleaned = baseRaw
-        .replaceAll(RegExp(r'\s*\([^)]*\)\s*$'), '')
-        .replaceAll(RegExp(r'[&*/:`<>?\\|"]'), '_')
-        .trim();
-    final exactCleaned = baseRaw.replaceAll(RegExp(r'[&*/:`<>?\\|"]'), '_').trim();
+    final romStem = game.romPath.isNotEmpty
+        ? p.basenameWithoutExtension(game.romPath).trim()
+        : '';
 
-    final nameCandidates = <String>{
-      exactCleaned,
-      cleaned,
-      '$cleaned (USA)',
-      '$cleaned (World)',
-      '$cleaned (Japan)',
-      '$cleaned (Europe)',
-      '$cleaned (USA, Europe)',
-    }.where((e) => e.isNotEmpty).toList();
+    final rawQueries = <String>{
+      baseRaw,
+      if (customQuery == null && romStem.isNotEmpty && romStem != baseRaw) romStem,
+    };
+
+    final nameCandidates = <String>{};
+    for (final q in rawQueries) {
+      // Libretro replaces illegal filename characters with '_'
+      final exactCleaned = q.replaceAll(RegExp(r'[&*/:`<>?\\|"]'), '_').trim();
+      final cleaned = q
+          .replaceAll(RegExp(r'\s*\([^)]*\)\s*$'), '')
+          .replaceAll(RegExp(r'[&*/:`<>?\\|"]'), '_')
+          .trim();
+      for (final c in [
+        exactCleaned,
+        cleaned,
+        '$cleaned (USA)',
+        '$cleaned (World)',
+        '$cleaned (Japan)',
+        '$cleaned (Europe)',
+        '$cleaned (USA, Europe)',
+      ]) {
+        if (c.isNotEmpty) nameCandidates.add(c);
+      }
+    }
 
     const kinds = ['Named_Boxarts', 'Named_Snaps', 'Named_Titles'];
     final encodedSys = Uri.encodeComponent(sysFolder);
@@ -1649,7 +1736,7 @@ class AppController extends ChangeNotifier {
         final url = 'https://thumbnails.libretro.com/$encodedSys/$kind/$encodedName';
         try {
           final resp = await http
-              .get(Uri.parse(url), headers: {'User-Agent': 'HandheldEmulator/2.2'})
+              .get(Uri.parse(url), headers: {'User-Agent': 'HandheldEmulator/2.3'})
               .timeout(const Duration(seconds: 6));
           if (resp.statusCode == 200 && resp.bodyBytes.length > 512) {
             await coversDir.create(recursive: true);
@@ -1667,6 +1754,100 @@ class AppController extends ChangeNotifier {
     return (
       ok: false,
       message: '找不到「$baseRaw」的官方封面，請改輸入遊戲英文原名，或改用「圖片網址／選擇本機圖片」',
+    );
+  }
+
+  /// One-tap batch thumbnail download over Wi-Fi for all games (or a specific console).
+  /// Verifies Wi-Fi / LAN connection first unless [ignoreWifiCheck] is true.
+  Future<({bool ok, bool wifiBlocked, int downloaded, int skipped, int failed, String message})>
+      downloadAllMissingCoversOnWifi({
+    bool forceAll = false,
+    bool ignoreWifiCheck = false,
+    String? consoleId,
+    bool Function()? shouldCancel,
+    void Function(int done, int total, String currentTitle)? onProgress,
+  }) async {
+    if (!ignoreWifiCheck) {
+      final onWifi = await isWifiConnected();
+      if (!onWifi) {
+        return (
+          ok: false,
+          wifiBlocked: true,
+          downloaded: 0,
+          skipped: 0,
+          failed: 0,
+          message: '目前未連上 Wi-Fi，已暫停一鍵下載縮圖以節省行動數據。請連上 Wi-Fi 後再試，或點「仍強制下載」。',
+        );
+      }
+    }
+
+    final candidates = games.where((g) {
+      if (g.isBuiltInDemo) return false;
+      if (consoleId != null && g.consoleId != consoleId) return false;
+      return true;
+    }).toList();
+
+    if (candidates.isEmpty) {
+      return (
+        ok: true,
+        wifiBlocked: false,
+        downloaded: 0,
+        skipped: 0,
+        failed: 0,
+        message: '目前清單中沒有可下載縮圖的遊戲',
+      );
+    }
+
+    final targets = <GameEntry>[];
+    var skipped = 0;
+    for (final g in candidates) {
+      final hasLocal =
+          g.coverPath != null && g.coverPath!.isNotEmpty && File(g.coverPath!).existsSync();
+      if (!forceAll && hasLocal) {
+        skipped++;
+      } else {
+        targets.add(g);
+      }
+    }
+
+    if (targets.isEmpty) {
+      return (
+        ok: true,
+        wifiBlocked: false,
+        downloaded: 0,
+        skipped: skipped,
+        failed: 0,
+        message: '全部 $skipped 款遊戲均已有縮圖！（若要重抓可勾選「覆蓋重抓已存在縮圖」）',
+      );
+    }
+
+    var downloaded = 0;
+    var failed = 0;
+    var done = 0;
+    for (final g in targets) {
+      if (shouldCancel?.call() == true) break;
+      onProgress?.call(done, targets.length, g.title);
+      final res = await autoFetchGameCoverFromLibretro(g);
+      if (res.ok) {
+        downloaded++;
+      } else {
+        failed++;
+      }
+      done++;
+      onProgress?.call(done, targets.length, g.title);
+    }
+
+    final canceled = shouldCancel?.call() == true;
+    final msg = canceled
+        ? '已停止下載：已完成 $downloaded 張，略過 $skipped 張，找不到 $failed 張'
+        : 'Wi-Fi 一鍵下載縮圖完成：成功 $downloaded 張，略過已有 $skipped 張${failed > 0 ? "，未匹配 $failed 張" : ""}';
+    return (
+      ok: true,
+      wifiBlocked: false,
+      downloaded: downloaded,
+      skipped: skipped,
+      failed: failed,
+      message: msg,
     );
   }
 

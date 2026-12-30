@@ -35,11 +35,40 @@ class RemoteTransferFile {
   final String name;
   final int sizeBytes;
 
-  String get sizeLabel {
-    if (sizeBytes < 1024) return '$sizeBytes B';
-    if (sizeBytes < 1024 * 1024) return '${(sizeBytes / 1024).toStringAsFixed(1)} KB';
-    return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  /// Parent folder relative path (empty string for root-level files).
+  String get folderPath {
+    final norm = relativePath.replaceAll('\\', '/');
+    final idx = norm.lastIndexOf('/');
+    if (idx <= 0) return '';
+    return norm.substring(0, idx);
   }
+
+  String get sizeLabel => formatTransferBytes(sizeBytes);
+}
+
+class RemoteTransferFolder {
+  const RemoteTransferFolder({
+    required this.folderPath,
+    required this.files,
+    required this.totalBytes,
+  });
+
+  final String folderPath;
+  final List<RemoteTransferFile> files;
+  final int totalBytes;
+
+  String get displayName => folderPath.isEmpty ? '（根目錄檔案）' : folderPath;
+  int get fileCount => files.length;
+  String get sizeLabel => formatTransferBytes(totalBytes);
+}
+
+String formatTransferBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
 /// Bidirectional Wi-Fi LAN File Transfer Service (Android Phone <-> Windows 11 PC):
@@ -189,25 +218,43 @@ class LanTransferService {
 
         if (req.method == 'POST' && req.uri.path == '/upload') {
           final targetType = req.uri.queryParameters['type'] ?? 'rom';
+          final rawRel = req.uri.queryParameters['rel'] ?? '';
           final rawName = req.uri.queryParameters['name'] ??
               'upload_${DateTime.now().millisecondsSinceEpoch}.bin';
-          final safeName = p.basename(Uri.decodeComponent(rawName));
+          final decodedCandidate = rawRel.trim().isNotEmpty
+              ? Uri.decodeComponent(rawRel)
+              : Uri.decodeComponent(rawName);
+          final safeRel = sanitizeRelativePath(decodedCandidate);
+          if (safeRel.isEmpty) {
+            req.response.statusCode = 400;
+            req.response.write('Invalid file path');
+            await req.response.close();
+            return;
+          }
 
           final targetDir = dirForType(targetType);
           await targetDir.create(recursive: true);
-          final outFile = File(p.join(targetDir.path, safeName));
+          final segments = safeRel.split('/');
+          final outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
+          if (!p.isWithin(targetDir.path, outFile.path)) {
+            req.response.statusCode = 400;
+            req.response.write('Invalid target path');
+            await req.response.close();
+            return;
+          }
+          await outFile.parent.create(recursive: true);
           final sink = outFile.openWrite();
           await sink.addStream(req);
           await sink.flush();
           await sink.close();
 
           final sizeKb = ((await outFile.length()) / 1024).toStringAsFixed(1);
-          _log('已接收 [$targetType]：$safeName ($sizeKb KB)');
+          _log('已接收 [$targetType]：$safeRel ($sizeKb KB)');
           onFileReceived(targetType, outFile);
 
           req.response.statusCode = 200;
           req.response.headers.contentType = ContentType.json;
-          req.response.write(jsonEncode({'ok': true, 'file': safeName}));
+          req.response.write(jsonEncode({'ok': true, 'file': safeRel}));
           await req.response.close();
           return;
         }
@@ -306,19 +353,59 @@ class LanTransferService {
     } catch (_) {}
   }
 
+  /// Sanitizes a relative file path (e.g. `GBA/RPG/Game.gba`) preventing directory traversal.
+  static String sanitizeRelativePath(String raw) {
+    final normalized = raw.replaceAll('\\', '/').trim();
+    if (normalized.isEmpty) return '';
+    final segments = normalized
+        .split('/')
+        .map((seg) => seg.trim().replaceAll(RegExp(r'[<>:"|?*\x00-\x1F]'), '_'))
+        .where((seg) => seg.isNotEmpty && seg != '.' && seg != '..')
+        .toList();
+    if (segments.isEmpty) return '';
+    return segments.join('/');
+  }
+
+  /// Groups remote files by their parent folder for one-tap folder pulling.
+  static List<RemoteTransferFolder> groupRemoteFolders(List<RemoteTransferFile> files) {
+    final map = <String, List<RemoteTransferFile>>{};
+    for (final f in files) {
+      map.putIfAbsent(f.folderPath, () => <RemoteTransferFile>[]).add(f);
+    }
+    final result = map.entries.map((e) {
+      final total = e.value.fold<int>(0, (acc, item) => acc + item.sizeBytes);
+      return RemoteTransferFolder(
+        folderPath: e.key,
+        files: e.value,
+        totalBytes: total,
+      );
+    }).toList();
+    result.sort((a, b) {
+      if (a.folderPath.isEmpty && b.folderPath.isNotEmpty) return 1;
+      if (b.folderPath.isEmpty && a.folderPath.isNotEmpty) return -1;
+      return a.folderPath.compareTo(b.folderPath);
+    });
+    return result;
+  }
+
   /// Sends a local file directly to another Handheld Emulator device over Wi-Fi LAN.
+  /// When [relativePath] is provided (e.g. `GBA/Pokemon.gba`), subfolder structure is preserved.
   Future<({bool ok, String message})> sendFileToPeer({
     required String baseUrl,
     required String targetType,
     required File file,
+    String? relativePath,
   }) async {
     if (!await file.exists()) {
       return (ok: false, message: '找不到本機檔案：${file.path}');
     }
     final cleanBase = _normalizeBaseUrl(baseUrl);
     final fileName = p.basename(file.path);
+    final safeRel =
+        relativePath != null && relativePath.trim().isNotEmpty ? sanitizeRelativePath(relativePath) : '';
+    final relParam = safeRel.isNotEmpty ? '&rel=${Uri.encodeComponent(safeRel)}' : '';
     final uri = Uri.parse(
-      '$cleanBase/upload?type=${Uri.encodeComponent(targetType)}&name=${Uri.encodeComponent(fileName)}',
+      '$cleanBase/upload?type=${Uri.encodeComponent(targetType)}&name=${Uri.encodeComponent(fileName)}$relParam',
     );
     final client = http.Client();
     try {
@@ -328,8 +415,9 @@ class LanTransferService {
       await file.openRead().pipe(req.sink);
       final resp = await sendFuture;
       if (resp.statusCode == 200) {
-        _log('已傳送至 $cleanBase [$targetType]：$fileName');
-        return (ok: true, message: '已成功傳送：$fileName');
+        final label = safeRel.isNotEmpty ? safeRel : fileName;
+        _log('已傳送至 $cleanBase [$targetType]：$label');
+        return (ok: true, message: '已成功傳送：$label');
       }
       return (ok: false, message: '對方回應錯誤 (HTTP ${resp.statusCode})');
     } catch (e) {
@@ -337,6 +425,98 @@ class LanTransferService {
     } finally {
       client.close();
     }
+  }
+
+  /// Recursively sends an entire local folder (including all nested subfolders & files)
+  /// to a peer Handheld Emulator device over Wi-Fi LAN.
+  Future<({bool ok, int sent, int failed, int total, String message})> sendFolderToPeer({
+    required String baseUrl,
+    required String targetType,
+    required Directory folder,
+    bool includeFolderName = true,
+    bool Function()? shouldCancel,
+    void Function(int done, int total, String currentRel)? onProgress,
+  }) async {
+    if (!await folder.exists()) {
+      return (ok: false, sent: 0, failed: 0, total: 0, message: '找不到指定資料夾：${folder.path}');
+    }
+    final rootName = p.basename(folder.path);
+    final items = <({File file, String relativePath})>[];
+    final queue = <Directory>[folder];
+
+    while (queue.isNotEmpty) {
+      final cur = queue.removeLast();
+      List<FileSystemEntity> entries;
+      try {
+        entries = await cur.list(followLinks: false).toList();
+      } catch (_) {
+        continue;
+      }
+      for (final entity in entries) {
+        if (entity is Directory) {
+          queue.add(entity);
+        } else if (entity is File) {
+          final relInside = p.relative(entity.path, from: folder.path).replaceAll('\\', '/');
+          final rel = includeFolderName && rootName.isNotEmpty ? '$rootName/$relInside' : relInside;
+          items.add((file: entity, relativePath: rel));
+        }
+      }
+    }
+
+    items.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+    return sendMappedFilesToPeer(
+      baseUrl: baseUrl,
+      targetType: targetType,
+      items: items,
+      shouldCancel: shouldCancel,
+      onProgress: onProgress,
+    );
+  }
+
+  /// Batch-sends a list of `(file, relativePath)` pairs (used by both local folders and Android SAF folders).
+  Future<({bool ok, int sent, int failed, int total, String message})> sendMappedFilesToPeer({
+    required String baseUrl,
+    required String targetType,
+    required List<({File file, String relativePath})> items,
+    bool Function()? shouldCancel,
+    void Function(int done, int total, String currentRel)? onProgress,
+  }) async {
+    if (items.isEmpty) {
+      return (ok: false, sent: 0, failed: 0, total: 0, message: '選取的資料夾內沒有可傳送的檔案');
+    }
+
+    var sent = 0;
+    var failed = 0;
+    var done = 0;
+    for (final item in items) {
+      if (shouldCancel?.call() == true) break;
+      onProgress?.call(done, items.length, item.relativePath);
+      final res = await sendFileToPeer(
+        baseUrl: baseUrl,
+        targetType: targetType,
+        file: item.file,
+        relativePath: item.relativePath,
+      );
+      if (res.ok) {
+        sent++;
+      } else {
+        failed++;
+      }
+      done++;
+      onProgress?.call(done, items.length, item.relativePath);
+    }
+
+    final canceled = shouldCancel?.call() == true;
+    final msg = canceled
+        ? '已停止資料夾傳送：成功 $sent / ${items.length} 個${failed > 0 ? "，失敗 $failed 個" : ""}'
+        : '資料夾批次傳送完成：成功 $sent / ${items.length} 個${failed > 0 ? "，失敗 $failed 個" : ""}';
+    return (
+      ok: sent > 0 && failed == 0 && !canceled,
+      sent: sent,
+      failed: failed,
+      total: items.length,
+      message: msg,
+    );
   }
 
   /// Lists files hosted on a peer Handheld Emulator device for pulling (PC <-> Phone).
@@ -364,17 +544,24 @@ class LanTransferService {
             ),
           )
           .toList();
-      return (ok: true, files: list, message: '找到 ${list.length} 個檔案');
+      final folderCount = groupRemoteFolders(list).length;
+      return (
+        ok: true,
+        files: list,
+        message: '找到 ${list.length} 個檔案（分佈於 $folderCount 個資料夾）',
+      );
     } catch (e) {
       return (ok: false, files: const <RemoteTransferFile>[], message: '連線失敗：$e');
     }
   }
 
   /// Downloads (pulls) a file from a peer Handheld Emulator device into [destDir].
+  /// When [preserveSubdirs] is true, preserves nested subfolder structure under [destDir].
   Future<({bool ok, File? file, String message})> pullFileFromPeer({
     required String baseUrl,
     required RemoteTransferFile remoteFile,
     required Directory destDir,
+    bool preserveSubdirs = true,
   }) async {
     final cleanBase = _normalizeBaseUrl(baseUrl);
     final url = Uri.parse(
@@ -387,16 +574,76 @@ class LanTransferService {
         return (ok: false, file: null, message: '下載失敗 (HTTP ${resp.statusCode})');
       }
       await destDir.create(recursive: true);
-      final outFile = File(p.join(destDir.path, p.basename(remoteFile.name)));
+      final safeRel = preserveSubdirs
+          ? sanitizeRelativePath(remoteFile.relativePath)
+          : p.basename(remoteFile.name);
+      final segments =
+          safeRel.isNotEmpty ? safeRel.split('/') : <String>[p.basename(remoteFile.name)];
+      final outFile = File(p.normalize(p.joinAll([destDir.path, ...segments])));
+      if (!p.isWithin(destDir.path, outFile.path)) {
+        return (ok: false, file: null, message: '無效的目標路徑：${remoteFile.relativePath}');
+      }
+      await outFile.parent.create(recursive: true);
       final sink = outFile.openWrite();
       await resp.stream.pipe(sink);
-      _log('已從 $cleanBase 拉取 [${remoteFile.type}]：${remoteFile.name}');
-      return (ok: true, file: outFile, message: '已下載：${remoteFile.name}');
+      _log('已從 $cleanBase 拉取 [${remoteFile.type}]：${remoteFile.relativePath}');
+      return (ok: true, file: outFile, message: '已下載：${remoteFile.relativePath}');
     } catch (e) {
       return (ok: false, file: null, message: '下載失敗：$e');
     } finally {
       client.close();
     }
+  }
+
+  /// Batch-pulls an entire remote folder (or all remote files) into [destDir]
+  /// while preserving relative subfolder paths.
+  Future<({bool ok, int pulled, int failed, int total, String message})> pullFilesFromPeer({
+    required String baseUrl,
+    required List<RemoteTransferFile> files,
+    required Directory destDir,
+    bool preserveSubdirs = true,
+    bool Function()? shouldCancel,
+    void Function(int done, int total, String currentRel)? onProgress,
+    Future<void> Function(RemoteTransferFile remoteFile, File savedFile)? onFilePulled,
+  }) async {
+    if (files.isEmpty) {
+      return (ok: false, pulled: 0, failed: 0, total: 0, message: '沒有可拉取的檔案');
+    }
+    var pulled = 0;
+    var failed = 0;
+    var done = 0;
+    for (final rf in files) {
+      if (shouldCancel?.call() == true) break;
+      onProgress?.call(done, files.length, rf.relativePath);
+      final res = await pullFileFromPeer(
+        baseUrl: baseUrl,
+        remoteFile: rf,
+        destDir: destDir,
+        preserveSubdirs: preserveSubdirs,
+      );
+      if (res.ok && res.file != null) {
+        pulled++;
+        if (onFilePulled != null) {
+          await onFilePulled(rf, res.file!);
+        }
+      } else {
+        failed++;
+      }
+      done++;
+      onProgress?.call(done, files.length, rf.relativePath);
+    }
+
+    final canceled = shouldCancel?.call() == true;
+    final msg = canceled
+        ? '已停止拉取：已下載 $pulled / ${files.length} 個${failed > 0 ? "，失敗 $failed 個" : ""}'
+        : '批次拉取完成：成功 $pulled / ${files.length} 個${failed > 0 ? "，失敗 $failed 個" : ""}';
+    return (
+      ok: pulled > 0 && failed == 0 && !canceled,
+      pulled: pulled,
+      failed: failed,
+      total: files.length,
+      message: msg,
+    );
   }
 
   static String _normalizeBaseUrl(String raw) {
@@ -449,29 +696,34 @@ class LanTransferService {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>掌機模擬器 · Wi-Fi 雙向傳檔中心</title>
+<title>掌機模擬器 · Wi-Fi 雙向傳檔中心（支援整個資料夾互傳）</title>
 <style>
   body{font-family:system-ui,-apple-system,sans-serif;background:#0e1117;color:#f3f4f6;margin:0;padding:20px;display:flex;justify-content:center}
-  .wrap{max-width:680px;width:100%;display:flex;flex-direction:column;gap:16px}
+  .wrap{max-width:720px;width:100%;display:flex;flex-direction:column;gap:16px}
   .card{background:#161b24;border:1px solid #273247;border-radius:16px;padding:20px}
   h1{margin:0 0 6px;font-size:21px;color:#60a5fa}
   h2{margin:0 0 10px;font-size:16px;color:#93c5fd}
   p{color:#9ca3af;font-size:13.5px;line-height:1.55;margin:4px 0 0}
   label{display:block;margin-top:12px;font-size:13.5px;font-weight:600}
   select,input[type=file]{width:100%;margin-top:6px;padding:10px;border-radius:10px;border:1px solid #374151;background:#1d2432;color:#fff;box-sizing:border-box}
-  button{margin-top:14px;padding:10px 16px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+  button{margin-top:12px;padding:10px 16px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
   button:hover{background:#1d4ed8}
+  button.secondary{background:#0f766e}
+  button.secondary:hover{background:#115e59}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .folder-hdr{display:flex;justify-content:space-between;align-items:center;background:#1d2432;padding:8px 12px;border-radius:10px;margin-top:10px;font-size:13.5px;font-weight:600;color:#93c5fd}
+  .folder-hdr button{margin-top:0;padding:5px 10px;font-size:12px;background:#059669}
   .file-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #242c3c;gap:10px;font-size:13px}
   .file-item a{color:#34d399;text-decoration:none;font-weight:600;white-space:nowrap}
-  #status{margin-top:12px;font-size:13px;color:#34d399;white-space:pre-wrap}
+  progress{width:100%;height:12px;margin-top:10px;display:none}
+  #status{margin-top:10px;font-size:13px;color:#34d399;white-space:pre-wrap;max-height:200px;overflow:auto}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
     <h1>掌機模擬器 · Wi-Fi 雙向傳檔中心</h1>
-    <p>裝置：$_deviceLabel ｜ 支援「上傳檔案至本裝置」與「從本裝置下載檔案到電腦／手機」，全程走區網高速直傳。</p>
+    <p>裝置：$_deviceLabel ｜ 支援「多個檔案」與「整個資料夾（含全部子資料夾）」高速互傳。</p>
     <label>① 上傳到本裝置的分類</label>
     <select id="type">
       <option value="rom">遊戲 ROM 檔案（上傳後自動加入我的遊戲）</option>
@@ -479,13 +731,17 @@ class LanTransferService {
       <option value="bios">主機 BIOS 檔案</option>
       <option value="core">Libretro 核心 (.so / .dll)</option>
     </select>
-    <label>選擇檔案（可多選）</label>
+    <label>選項 A：選擇整個資料夾批次上傳（含全部子資料夾，最省時間）</label>
+    <input id="folderFiles" type="file" webkitdirectory directory multiple />
+    <button class="secondary" style="width:100%" onclick="uploadList(document.getElementById('folderFiles').files)">開始上傳整個資料夾</button>
+    <label>選項 B：選擇單一或多個檔案上傳</label>
     <input id="files" type="file" multiple />
-    <button style="width:100%" onclick="uploadAll()">開始上傳至本裝置</button>
+    <button style="width:100%" onclick="uploadList(document.getElementById('files').files)">開始上傳選取的檔案</button>
+    <progress id="prog" value="0" max="100"></progress>
     <div id="status"></div>
   </div>
   <div class="card">
-    <h2>② 瀏覽並下載本裝置檔案（手機 ⇄ 電腦雙向取出）</h2>
+    <h2>② 瀏覽並下載本裝置檔案／整個資料夾（手機 ⇄ 電腦雙向取出）</h2>
     <div class="row">
       <select id="browseType" style="flex:1;margin-top:0" onchange="loadFiles()">
         <option value="rom">本裝置遊戲 ROM</option>
@@ -499,23 +755,55 @@ class LanTransferService {
   </div>
 </div>
 <script>
-async function uploadAll() {
-  const files = document.getElementById('files').files;
+let currentFiles = [];
+async function uploadList(fileList) {
+  const files = Array.from(fileList || []);
   const type = document.getElementById('type').value;
   const st = document.getElementById('status');
-  if (!files.length) { st.textContent = '請先選擇至少一個檔案。'; return; }
-  st.textContent = '';
-  for (const f of files) {
-    st.textContent += '上傳中: ' + f.name + '...\\n';
-    const res = await fetch('/upload?type=' + encodeURIComponent(type) + '&name=' + encodeURIComponent(f.name), {
-      method: 'POST',
-      body: f
-    });
-    if (res.ok) st.textContent += '完成: ' + f.name + '\\n';
-    else st.textContent += '失敗: ' + f.name + '\\n';
+  const prog = document.getElementById('prog');
+  if (!files.length) { st.textContent = '請先選擇檔案或資料夾。'; return; }
+  prog.style.display = 'block';
+  prog.max = files.length;
+  prog.value = 0;
+  let ok = 0, fail = 0;
+  st.textContent = '準備上傳共 ' + files.length + ' 個檔案...\\n';
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const rel = f.webkitRelativePath && f.webkitRelativePath.length ? f.webkitRelativePath : f.name;
+    st.textContent = '上傳中 (' + (i + 1) + '/' + files.length + ')：' + rel + '\\n已成功：' + ok + '，失敗：' + fail;
+    try {
+      const res = await fetch(
+        '/upload?type=' + encodeURIComponent(type) +
+        '&name=' + encodeURIComponent(f.name) +
+        '&rel=' + encodeURIComponent(rel),
+        { method: 'POST', body: f }
+      );
+      if (res.ok) ok++; else fail++;
+    } catch (_) { fail++; }
+    prog.value = i + 1;
   }
+  st.textContent = '全部上傳完成！共 ' + files.length + ' 個檔案（成功 ' + ok + '，失敗 ' + fail + '）。';
   loadFiles();
 }
+
+async function downloadFolder(folderKey) {
+  const type = document.getElementById('browseType').value;
+  const items = currentFiles.filter(f => {
+    const idx = f.rel.lastIndexOf('/');
+    const fk = idx > 0 ? f.rel.substring(0, idx) : '';
+    return folderKey === '__ALL__' || fk === folderKey;
+  });
+  for (const f of items) {
+    const a = document.createElement('a');
+    a.href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
+    a.download = f.name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    await new Promise(r => setTimeout(r, 260));
+  }
+}
+
 async function loadFiles() {
   const type = document.getElementById('browseType').value;
   const box = document.getElementById('fileList');
@@ -523,15 +811,30 @@ async function loadFiles() {
   try {
     const res = await fetch('/api/files?type=' + encodeURIComponent(type));
     const data = await res.json();
-    if (!data.files || !data.files.length) {
+    currentFiles = data.files || [];
+    if (!currentFiles.length) {
       box.innerHTML = '<p>此分類目前尚無檔案。</p>';
       return;
     }
-    box.innerHTML = data.files.map(f => {
-      const kb = f.size < 1048576 ? (f.size / 1024).toFixed(1) + ' KB' : (f.size / 1048576).toFixed(1) + ' MB';
-      const href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
-      return '<div class="file-item"><span>' + f.rel + ' (' + kb + ')</span><a href="' + href + '">下載</a></div>';
-    }).join('');
+    const groups = {};
+    for (const f of currentFiles) {
+      const idx = f.rel.lastIndexOf('/');
+      const fk = idx > 0 ? f.rel.substring(0, idx) : '';
+      if (!groups[fk]) groups[fk] = [];
+      groups[fk].push(f);
+    }
+    let html = '<button class="secondary" style="width:100%;margin-top:0;margin-bottom:8px" onclick="downloadFolder(\\'__ALL__\\')">一鍵批次下載全部（' + currentFiles.length + ' 個檔案）</button>';
+    for (const fk of Object.keys(groups).sort()) {
+      const arr = groups[fk];
+      const label = fk ? ('資料夾：' + fk + '（' + arr.length + ' 個檔案）') : ('根目錄檔案（' + arr.length + ' 個檔案）');
+      html += '<div class="folder-hdr"><span>' + label + '</span><button onclick="downloadFolder(' + JSON.stringify(fk) + ')">下載整個資料夾</button></div>';
+      html += arr.map(f => {
+        const kb = f.size < 1048576 ? (f.size / 1024).toFixed(1) + ' KB' : (f.size / 1048576).toFixed(1) + ' MB';
+        const href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
+        return '<div class="file-item"><span>' + f.rel + ' (' + kb + ')</span><a href="' + href + '">下載</a></div>';
+      }).join('');
+    }
+    box.innerHTML = html;
   } catch (e) {
     box.textContent = '讀取失敗: ' + e;
   }

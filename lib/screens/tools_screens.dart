@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
 
 import '../models/console_system.dart';
 import '../models/emulator_models.dart';
@@ -891,6 +892,10 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
   final TextEditingController _peerUrlCtrl = TextEditingController();
   String _transferType = 'rom';
   bool _isBusy = false;
+  bool _cancelTransfer = false;
+  int _progressDone = 0;
+  int _progressTotal = 0;
+  String _progressLabel = '';
   List<RemoteTransferFile> _remoteFiles = [];
 
   @override
@@ -909,6 +914,13 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     _peerUrlCtrl.dispose();
     super.dispose();
   }
+
+  Directory _destDirForType(String type) => switch (type) {
+        'bios' => widget.controller.biosDir,
+        'core' => widget.controller.coresDir,
+        'save' => widget.controller.savesDir,
+        _ => widget.controller.defaultRomsDir,
+      };
 
   Future<void> _toggle() async {
     final lan = widget.controller.lanService;
@@ -944,11 +956,23 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     );
     if (picked.isEmpty) return;
 
-    setState(() => _isBusy = true);
+    setState(() {
+      _isBusy = true;
+      _cancelTransfer = false;
+      _progressDone = 0;
+      _progressTotal = picked.length;
+      _progressLabel = '準備傳送...';
+    });
     var okCount = 0;
     var failCount = 0;
-    for (final pf in picked) {
+    for (var i = 0; i < picked.length; i++) {
+      if (_cancelTransfer || !mounted) break;
+      final pf = picked[i];
       if (pf.path == null) continue;
+      setState(() {
+        _progressDone = i;
+        _progressLabel = p.basename(pf.path!);
+      });
       final res = await widget.controller.lanService.sendFileToPeer(
         baseUrl: target,
         targetType: _transferType,
@@ -959,14 +983,123 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       } else {
         failCount++;
       }
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() => _progressDone = i + 1);
+      }
     }
     if (!mounted) return;
-    setState(() => _isBusy = false);
+    setState(() {
+      _isBusy = false;
+      _progressLabel = '';
+    });
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('傳送完成：成功 $okCount 個${failCount > 0 ? "，失敗 $failCount 個" : ""}'),
       ),
+    );
+  }
+
+  /// Sends an entire local folder (including all nested subfolders & files) to a peer device.
+  /// Works on Windows 11 filesystem folders and Android SAF `content://` folders alike.
+  Future<void> _pushFolderToPeer() async {
+    final target = _peerUrlCtrl.text.trim();
+    if (target.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先點選下方自動偵測到的裝置，或輸入對方網址（例：192.168.1.25:8099）')),
+      );
+      return;
+    }
+    final uri = await FilePicker.pickDirectory(
+      dialogTitle: '選擇要整個傳送給對方的資料夾（會自動傳送全部子資料夾與檔案）',
+    );
+    if (uri == null) return;
+
+    setState(() {
+      _isBusy = true;
+      _cancelTransfer = false;
+      _progressDone = 0;
+      _progressTotal = 0;
+      _progressLabel = '正在掃描資料夾內全部檔案...';
+    });
+
+    ({bool ok, int sent, int failed, int total, String message}) result;
+    Directory? safTempDir;
+    try {
+      if (Platform.isAndroid && uri.scheme == 'content') {
+        safTempDir = Directory(
+          p.join(
+            Directory.systemTemp.path,
+            'he_folder_push_${DateTime.now().millisecondsSinceEpoch}',
+          ),
+        );
+        await safTempDir.create(recursive: true);
+        final decodedRoot = AppController.decodeAndroidTreeUri(uri.toString());
+        final rootFolderName = p.basename(decodedRoot);
+        final scanned = await widget.controller.pcTranslationService.scanAndroidSafTree(
+          treeUri: uri.toString(),
+          extensions: const [],
+          destDir: safTempDir.path,
+        );
+        final items = scanned
+            .map((m) {
+              final lp = m['localPath'] ?? '';
+              final rp = m['relativePath'] ?? p.basename(lp);
+              final rel = rootFolderName.isNotEmpty && !rp.startsWith('$rootFolderName/')
+                  ? '$rootFolderName/$rp'
+                  : rp;
+              return (file: File(lp), relativePath: rel);
+            })
+            .where((e) => e.file.path.isNotEmpty && e.file.existsSync())
+            .toList();
+
+        result = await widget.controller.lanService.sendMappedFilesToPeer(
+          baseUrl: target,
+          targetType: _transferType,
+          items: items,
+          shouldCancel: () => _cancelTransfer || !mounted,
+          onProgress: (done, total, rel) {
+            if (!mounted) return;
+            setState(() {
+              _progressDone = done;
+              _progressTotal = total;
+              _progressLabel = rel;
+            });
+          },
+        );
+      } else {
+        final dirPath = uri.scheme == 'file' ? uri.toFilePath() : uri.toString();
+        result = await widget.controller.lanService.sendFolderToPeer(
+          baseUrl: target,
+          targetType: _transferType,
+          folder: Directory(dirPath),
+          includeFolderName: true,
+          shouldCancel: () => _cancelTransfer || !mounted,
+          onProgress: (done, total, rel) {
+            if (!mounted) return;
+            setState(() {
+              _progressDone = done;
+              _progressTotal = total;
+              _progressLabel = rel;
+            });
+          },
+        );
+      }
+    } finally {
+      if (safTempDir != null) {
+        try {
+          if (await safTempDir.exists()) await safTempDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isBusy = false;
+      _cancelTransfer = false;
+      _progressLabel = '';
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(result.message), duration: const Duration(seconds: 4)),
     );
   }
 
@@ -978,7 +1111,11 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       );
       return;
     }
-    setState(() => _isBusy = true);
+    setState(() {
+      _isBusy = true;
+      _progressTotal = 0;
+      _progressLabel = '正在讀取對方檔案與資料夾清單...';
+    });
     final res = await widget.controller.lanService.fetchPeerFiles(
       baseUrl: target,
       targetType: _transferType,
@@ -986,6 +1123,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     if (!mounted) return;
     setState(() {
       _isBusy = false;
+      _progressLabel = '';
       _remoteFiles = res.files;
     });
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.message)));
@@ -994,24 +1132,72 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
   Future<void> _pullSingleFile(RemoteTransferFile rf) async {
     final target = _peerUrlCtrl.text.trim();
     if (target.isEmpty) return;
-    setState(() => _isBusy = true);
-    final destDir = switch (rf.type) {
-      'bios' => widget.controller.biosDir,
-      'core' => widget.controller.coresDir,
-      'save' => widget.controller.savesDir,
-      _ => widget.controller.defaultRomsDir,
-    };
+    setState(() {
+      _isBusy = true;
+      _progressDone = 0;
+      _progressTotal = 1;
+      _progressLabel = rf.relativePath;
+    });
+    final destDir = _destDirForType(rf.type);
     final res = await widget.controller.lanService.pullFileFromPeer(
       baseUrl: target,
       remoteFile: rf,
       destDir: destDir,
+      preserveSubdirs: true,
     );
     if (res.ok && res.file != null && rf.type == 'rom') {
       await widget.controller.importRomFile(res.file!, copyToRomsDir: false);
     }
     if (!mounted) return;
-    setState(() => _isBusy = false);
+    setState(() {
+      _isBusy = false;
+      _progressLabel = '';
+    });
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.message)));
+  }
+
+  /// Batch-pulls an entire remote folder (or all remote files) into local storage.
+  Future<void> _pullBatchFiles(List<RemoteTransferFile> files, String label) async {
+    final target = _peerUrlCtrl.text.trim();
+    if (target.isEmpty || files.isEmpty) return;
+    setState(() {
+      _isBusy = true;
+      _cancelTransfer = false;
+      _progressDone = 0;
+      _progressTotal = files.length;
+      _progressLabel = '準備拉取 $label...';
+    });
+
+    final destDir = _destDirForType(files.first.type);
+    final res = await widget.controller.lanService.pullFilesFromPeer(
+      baseUrl: target,
+      files: files,
+      destDir: destDir,
+      preserveSubdirs: true,
+      shouldCancel: () => _cancelTransfer || !mounted,
+      onProgress: (done, total, rel) {
+        if (!mounted) return;
+        setState(() {
+          _progressDone = done;
+          _progressTotal = total;
+          _progressLabel = rel;
+        });
+      },
+      onFilePulled: (rf, savedFile) async {
+        if (rf.type == 'rom') {
+          await widget.controller.importRomFile(savedFile, copyToRomsDir: false);
+        }
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      _isBusy = false;
+      _cancelTransfer = false;
+      _progressLabel = '';
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$label · ${res.message}'), duration: const Duration(seconds: 4)),
+    );
   }
 
   @override
@@ -1019,9 +1205,10 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     final s = widget.controller.strings;
     final lan = widget.controller.lanService;
     final peers = lan.discoveredPeers;
+    final remoteFolders = LanTransferService.groupRemoteFolders(_remoteFiles);
 
     return Scaffold(
-      appBar: AppBar(title: Text('${s.t('wifi_title')}（手機 ⇄ 電腦雙向互傳）')),
+      appBar: AppBar(title: Text('${s.t('wifi_title')}（手機 ⇄ 電腦資料夾互傳）')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -1045,12 +1232,12 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              '一、開啟本機 Wi-Fi 雙向傳檔伺服器',
+                              '一、開啟本機 Wi-Fi 雙向傳檔伺服器（支援整個資料夾）',
                               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              '讓手機與 Win11 連同一台 Wi-Fi。啟動後可用電腦瀏覽器開啟下方網址「上傳檔案到手機」或「下載手機內檔案」，也可讓另一台掌機模擬器自動偵測連線。',
+                              '讓手機與 Win11 連同一台 Wi-Fi。啟動後可用電腦瀏覽器開啟下方網址「直接上傳整個資料夾」或「批次下載整個資料夾」，也可讓另一台掌機模擬器自動連線直傳。',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
@@ -1121,7 +1308,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                       SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '二、裝置互傳（手機 ⇄ Win11 掌機模擬器直傳）',
+                          '二、裝置互傳（手機 ⇄ Win11 檔案／資料夾批次直傳）',
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                         ),
                       ),
@@ -1129,7 +1316,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '在另一台手機或電腦開啟上方「啟動伺服器」後，此處會自動偵測並列出對方裝置（免記 IP），可直接「傳檔案過去」或「把對方檔案拉回來」。',
+                    '在另一台手機或電腦開啟上方「啟動伺服器」後，此處會自動偵測對方裝置（免記 IP）。支援「整個資料夾批次傳送」與「整包資料夾一鍵拉取」，不用一個一個點。',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 10),
@@ -1193,29 +1380,105 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
                     runSpacing: 8,
                     children: [
                       FilledButton.icon(
+                        onPressed: _isBusy ? null : _pushFolderToPeer,
+                        icon: const Icon(Icons.drive_folder_upload_rounded, size: 18),
+                        label: const Text('選擇整個資料夾傳送（含子資料夾）'),
+                      ),
+                      FilledButton.tonalIcon(
                         onPressed: _isBusy ? null : _pushFilesToPeer,
                         icon: const Icon(Icons.upload_file_rounded, size: 18),
-                        label: const Text('選擇檔案傳送給對方'),
+                        label: const Text('選擇檔案傳送'),
                       ),
                       FilledButton.tonalIcon(
                         onPressed: _isBusy ? null : _browsePeerFiles,
                         icon: const Icon(Icons.download_for_offline_rounded, size: 18),
-                        label: const Text('瀏覽並拉取對方檔案'),
+                        label: const Text('瀏覽並拉取對方資料夾／檔案'),
                       ),
                     ],
                   ),
                   if (_isBusy) ...[
-                    const SizedBox(height: 10),
-                    const LinearProgressIndicator(),
+                    const SizedBox(height: 12),
+                    LinearProgressIndicator(
+                      value: _progressTotal > 0 ? _progressDone / _progressTotal : null,
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _progressTotal > 0
+                                ? '進度：$_progressDone / $_progressTotal · $_progressLabel'
+                                : _progressLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => setState(() => _cancelTransfer = true),
+                          icon: const Icon(Icons.stop_circle_outlined, size: 16),
+                          label: const Text('停止'),
+                        ),
+                      ],
+                    ),
                   ],
                   if (_remoteFiles.isNotEmpty) ...[
                     const Divider(height: 20),
-                    Text(
-                      '對方裝置檔案清單（點右側下載至本機）',
-                      style: Theme.of(context).textTheme.titleSmall,
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '對方裝置資料夾與檔案（共 ${_remoteFiles.length} 個）',
+                            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                          ),
+                        ),
+                        FilledButton.icon(
+                          onPressed: _isBusy
+                              ? null
+                              : () => _pullBatchFiles(_remoteFiles, '全部檔案'),
+                          icon: const Icon(Icons.downloading_rounded, size: 16),
+                          label: Text('全部一鍵拉取 (${_remoteFiles.length})'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ...remoteFolders.map(
+                      (folder) => Card(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest
+                            .withValues(alpha: 0.45),
+                        margin: const EdgeInsets.only(bottom: 6),
+                        child: ListTile(
+                          dense: true,
+                          leading: const Icon(Icons.folder_rounded, color: Colors.amber),
+                          title: Text(
+                            folder.displayName,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text('${folder.fileCount} 個檔案 · ${folder.sizeLabel}'),
+                          trailing: FilledButton.tonalIcon(
+                            onPressed: _isBusy
+                                ? null
+                                : () => _pullBatchFiles(
+                                      folder.files,
+                                      '資料夾 ${folder.displayName}',
+                                    ),
+                            icon: const Icon(Icons.folder_copy_rounded, size: 16),
+                            label: const Text('拉取整個資料夾'),
+                          ),
+                        ),
+                      ),
                     ),
                     const SizedBox(height: 6),
-                    ..._remoteFiles.take(40).map(
+                    Text(
+                      '個別檔案清單（顯示前 50 筆）',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    ..._remoteFiles.take(50).map(
                           (rf) => ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,

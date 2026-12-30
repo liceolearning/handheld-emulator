@@ -859,6 +859,11 @@ class _HomeShellState extends State<HomeShell> {
               icon: const Icon(Icons.wifi_tethering_rounded, size: 18),
               label: Text(s.t('wifi_transfer')),
             ),
+            OutlinedButton.icon(
+              onPressed: () => showBatchWifiCoverDownloadDialog(context, c),
+              icon: const Icon(Icons.wifi_rounded, size: 18),
+              label: const Text('Wi-Fi 一鍵下載縮圖'),
+            ),
           ],
         ),
         const SizedBox(height: 8),
@@ -935,6 +940,8 @@ class _HomeShellState extends State<HomeShell> {
                             await showResetGameCoreDialog(context, c, g);
                           case 'rename':
                             await showRenameGameDialog(context, c, g);
+                          case 'rename_file':
+                            await showRenameGameFileDialog(context, c, g);
                           case 'controls':
                             await Navigator.push(
                               context,
@@ -953,6 +960,11 @@ class _HomeShellState extends State<HomeShell> {
                         const PopupMenuItem(value: 'core', child: Text('設定合規核心')),
                         const PopupMenuItem(value: 'reset_core', child: Text('重置合規核心')),
                         PopupMenuItem(value: 'rename', child: Text(s.t('rename_game'))),
+                        if (!g.isBuiltInDemo)
+                          const PopupMenuItem(
+                            value: 'rename_file',
+                            child: Text('修改遊戲檔案名稱（實際 ROM 檔名）'),
+                          ),
                         PopupMenuItem(value: 'controls', child: Text(s.t('per_game_controls'))),
                         PopupMenuItem(
                           value: 'fav',
@@ -1571,7 +1583,7 @@ class _HomeShellState extends State<HomeShell> {
                 onTap: () => showLicensePage(
                   context: context,
                   applicationName: s.t('app_name'),
-                  applicationVersion: kGooglePlayBuild ? '2.2.0 (Google Play)' : '2.2.0',
+                  applicationVersion: kGooglePlayBuild ? '2.3.0 (Google Play)' : '2.3.0',
                   applicationLegalese: '方案 B 永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
                 ),
               ),

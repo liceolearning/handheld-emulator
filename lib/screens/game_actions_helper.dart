@@ -564,6 +564,17 @@ Future<void> showRenameGameDialog(
             '僅修改清單與存檔顯示名稱，不會影響本機 ROM 與 Google 雲端硬碟存檔關聯。',
             style: TextStyle(fontSize: 12),
           ),
+          if (!game.isBuiltInDemo) ...[
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: () {
+                Navigator.pop(ctx);
+                showRenameGameFileDialog(context, controller, game);
+              },
+              icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 18),
+              label: const Text('改為修改本機實際 ROM 檔案名稱'),
+            ),
+          ],
         ],
       ),
       actions: [
@@ -581,6 +592,126 @@ Future<void> showRenameGameDialog(
           child: Text(s.t('save')),
         ),
       ],
+    ),
+  );
+}
+
+/// Renames the actual ROM file on disk (keeping saves, hash, core binding, and thumbnail intact).
+Future<void> showRenameGameFileDialog(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  final s = controller.strings;
+  final oldFileName = p.basename(game.romPath);
+  final oldExt = p.extension(game.romPath);
+  final oldStem = p.basenameWithoutExtension(game.romPath);
+  final ctrl = TextEditingController(text: oldStem);
+  var preserveExt = true;
+  var alsoSyncTitle = true;
+  String? errorText;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) => AlertDialog(
+        icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 30),
+        title: const Text('修改遊戲檔案名稱'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '目前檔名：$oldFileName',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '檔案路徑：${game.romPath}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                decoration: InputDecoration(
+                  labelText: preserveExt ? '新檔案名稱（自動保留 $oldExt）' : '完整新檔案名稱（含副檔名）',
+                  suffixText: preserveExt && oldExt.isNotEmpty ? oldExt : null,
+                  errorText: errorText,
+                ),
+                onChanged: (_) {
+                  if (errorText != null) setDlgState(() => errorText = null);
+                },
+              ),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: preserveExt,
+                onChanged: (v) {
+                  setDlgState(() {
+                    preserveExt = v ?? true;
+                    if (!preserveExt &&
+                        oldExt.isNotEmpty &&
+                        !ctrl.text.toLowerCase().endsWith(oldExt.toLowerCase())) {
+                      ctrl.text = '${ctrl.text}$oldExt';
+                    } else if (preserveExt &&
+                        oldExt.isNotEmpty &&
+                        ctrl.text.toLowerCase().endsWith(oldExt.toLowerCase())) {
+                      ctrl.text = ctrl.text.substring(0, ctrl.text.length - oldExt.length);
+                    }
+                  });
+                },
+                title: Text('自動保留副檔名（$oldExt）'),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: alsoSyncTitle,
+                onChanged: (v) => setDlgState(() => alsoSyncTitle = v ?? true),
+                title: const Text('同時更新遊戲清單顯示名稱'),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '說明：此功能會直接修改本機磁碟上的實際 ROM 檔名，原本的本機存檔、雲端硬碟存檔、合規核心與遊戲縮圖均會完整保留。',
+                style: TextStyle(fontSize: 12, height: 1.4),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('cancel')),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              final res = await controller.renameGameFile(
+                game,
+                ctrl.text,
+                preserveExtension: preserveExt,
+                alsoSyncTitle: alsoSyncTitle,
+              );
+              if (!ctx.mounted) return;
+              if (!res.ok) {
+                setDlgState(() => errorText = res.message);
+                return;
+              }
+              Navigator.pop(ctx);
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(res.message)),
+                );
+              }
+            },
+            icon: const Icon(Icons.check_rounded, size: 18),
+            label: const Text('確認改名'),
+          ),
+        ],
+      ),
     ),
   );
 }
@@ -746,6 +877,7 @@ Widget buildGameThumbnail(
 }
 
 /// Interactive dialog allowing users to set a game's left-side thumbnail via:
+/// 0. One-tap Wi-Fi batch download for ALL games missing covers
 /// 1. One-tap auto-fetch from official Libretro Thumbnails online database
 /// 2. Direct network image URL
 /// 3. Local image file from phone gallery or Windows PC
@@ -757,6 +889,9 @@ Future<void> showGameCoverDialog(
 ) async {
   final queryCtrl = TextEditingController(text: game.title);
   final urlCtrl = TextEditingController(text: game.coverUrl ?? '');
+  final initialWifi = await controller.isWifiConnected();
+  if (!context.mounted) return;
+  var onWifi = initialWifi;
   var busy = false;
   String? statusMsg;
 
@@ -773,9 +908,57 @@ Future<void> showGameCoverDialog(
               Center(
                 child: buildGameThumbnail(ctx, controller, game, size: 120, interactive: false),
               ),
+              const SizedBox(height: 12),
+              Card(
+                color: (onWifi ? Colors.green : Colors.orange).withValues(alpha: 0.12),
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            onWifi ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                            size: 18,
+                            color: onWifi ? Colors.green : Colors.orange,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              onWifi
+                                  ? '已連上 Wi-Fi：可一鍵下載全部遊戲縮圖'
+                                  : '尚未連上 Wi-Fi（連上 Wi-Fi 後可一鍵補齊全部縮圖）',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: busy
+                              ? null
+                              : () async {
+                                  final wifiNow = await controller.isWifiConnected();
+                                  if (!ctx.mounted) return;
+                                  setDlgState(() => onWifi = wifiNow);
+                                  await showBatchWifiCoverDownloadDialog(ctx, controller);
+                                  if (ctx.mounted) setDlgState(() {});
+                                },
+                          icon: const Icon(Icons.wifi_rounded, size: 18),
+                          label: const Text('連上 Wi-Fi 一鍵下載全部遊戲縮圖'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
               const SizedBox(height: 14),
               const Text(
-                '方式一：網路自動抓取官方遊戲封面（Libretro Thumbnails）',
+                '方式一：網路自動抓取本遊戲官方封面（Libretro Thumbnails）',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
               ),
               const SizedBox(height: 6),
@@ -920,6 +1103,154 @@ Future<void> showGameCoverDialog(
           ),
         ],
       ),
+    ),
+  );
+}
+
+/// One-tap Wi-Fi batch thumbnail downloader for all games (or a chosen console).
+Future<void> showBatchWifiCoverDownloadDialog(
+  BuildContext context,
+  AppController controller, {
+  String? consoleId,
+}) async {
+  var onWifi = await controller.isWifiConnected();
+  if (!context.mounted) return;
+  var forceAll = false;
+  var running = false;
+  var cancelRequested = false;
+  var done = 0;
+  var total = 0;
+  var currentTitle = '';
+  String? summary;
+
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) {
+        final missingCount = controller.games.where((g) {
+          if (g.isBuiltInDemo) return false;
+          if (consoleId != null && g.consoleId != consoleId) return false;
+          final hasLocal =
+              g.coverPath != null && g.coverPath!.isNotEmpty && File(g.coverPath!).existsSync();
+          return !hasLocal;
+        }).length;
+
+        Future<void> startBatch({required bool ignoreWifiCheck}) async {
+          setDlgState(() {
+            running = true;
+            cancelRequested = false;
+            done = 0;
+            total = 0;
+            currentTitle = '檢查網路與遊戲清單中...';
+            summary = null;
+          });
+          final res = await controller.downloadAllMissingCoversOnWifi(
+            forceAll: forceAll,
+            ignoreWifiCheck: ignoreWifiCheck,
+            consoleId: consoleId,
+            shouldCancel: () => cancelRequested,
+            onProgress: (d, t, title) {
+              if (!ctx.mounted) return;
+              setDlgState(() {
+                done = d;
+                total = t;
+                currentTitle = title;
+              });
+            },
+          );
+          if (!ctx.mounted) return;
+          final wifiAgain = await controller.isWifiConnected();
+          if (!ctx.mounted) return;
+          setDlgState(() {
+            running = false;
+            onWifi = wifiAgain;
+            summary = res.message;
+          });
+        }
+
+        return AlertDialog(
+          icon: Icon(
+            onWifi ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+            size: 32,
+            color: onWifi ? Colors.green : Colors.orange,
+          ),
+          title: const Text('Wi-Fi 一鍵下載遊戲縮圖'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  onWifi
+                      ? '目前狀態：已連上 Wi-Fi／區域網路（可高速批次抓取全部遊戲封面）'
+                      : '目前狀態：未偵測到 Wi-Fi 連線（建議連上 Wi-Fi 後再一鍵下載，以節省行動數據）',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: onWifi ? Colors.green : Colors.orange,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '待補齊縮圖遊戲數量：$missingCount 款',
+                  style: Theme.of(ctx).textTheme.bodyMedium,
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: forceAll,
+                  onChanged: running ? null : (v) => setDlgState(() => forceAll = v ?? false),
+                  title: const Text('覆蓋重抓已存在縮圖的遊戲'),
+                ),
+                if (running) ...[
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: total > 0 ? done / total : null),
+                  const SizedBox(height: 6),
+                  Text(
+                    total > 0 ? '進度：$done / $total · $currentTitle' : currentTitle,
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ],
+                if (summary != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    summary!,
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            if (running)
+              OutlinedButton.icon(
+                onPressed: () => setDlgState(() => cancelRequested = true),
+                icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                label: const Text('停止下載'),
+              )
+            else ...[
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(controller.strings.t('close')),
+              ),
+              if (!onWifi)
+                OutlinedButton(
+                  onPressed: () => startBatch(ignoreWifiCheck: true),
+                  child: const Text('仍強制下載'),
+                ),
+              FilledButton.icon(
+                onPressed: () => startBatch(ignoreWifiCheck: false),
+                icon: const Icon(Icons.wifi_rounded, size: 18),
+                label: const Text('連上 Wi-Fi 一鍵下載'),
+              ),
+            ],
+          ],
+        );
+      },
     ),
   );
 }

@@ -422,4 +422,114 @@ void main() {
     expect(pullRes.ok, isTrue);
     expect(pullRes.file!.readAsBytesSync(), [1, 2, 3, 4]);
   });
+
+  test('v2.3.0 ROM file rename on disk, Wi-Fi batch covers, and entire-folder Wi-Fi transfer',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v23_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await controller.initialize(overrideAppDataDir: tmpDir);
+
+    // 1. Rename actual ROM file on disk (preserving extension, keeping romHash & syncing title)
+    final srcRom = File(p.join(tmpDir.path, 'orig_rom.gba'))..writeAsBytesSync([10, 20, 30, 40]);
+    final game = await controller.importRomFile(srcRom, forcedConsoleId: 'gba');
+    final origHash = game.romHash;
+    final origStoredPath = game.romPath;
+    expect(File(origStoredPath).existsSync(), isTrue);
+
+    // Reject invalid filename characters
+    final badRes = await controller.renameGameFile(game, 'bad/name:test');
+    expect(badRes.ok, isFalse);
+
+    // Valid rename without typing extension -> automatically keeps .gba
+    final renameRes = await controller.renameGameFile(game, '超級瑪利歐GBA');
+    expect(renameRes.ok, isTrue);
+    expect(p.basename(game.romPath), '超級瑪利歐GBA.gba');
+    expect(game.title, '超級瑪利歐GBA');
+    expect(game.romHash, origHash);
+    expect(File(game.romPath).existsSync(), isTrue);
+    expect(File(origStoredPath).existsSync(), isFalse);
+
+    // 2. Wi-Fi batch cover download skips games that already have local cover
+    final coverImg = File(p.join(tmpDir.path, 'thumb.png'))
+      ..writeAsBytesSync([0x89, 0x50, 0x4E, 0x47]);
+    await controller.setGameCoverFromLocalFile(game, coverImg);
+    final batchRes = await controller.downloadAllMissingCoversOnWifi(ignoreWifiCheck: true);
+    expect(batchRes.ok, isTrue);
+    expect(batchRes.skipped, 1);
+    expect(batchRes.downloaded, 0);
+
+    // 3. Entire-folder bidirectional Wi-Fi transfer (push folder -> group -> pull entire folder)
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+    final packDir = Directory(p.join(tmpDir.path, 'RomPack'))..createSync();
+    final subGba = Directory(p.join(packDir.path, 'GBA'))..createSync();
+    final subNds = Directory(p.join(packDir.path, 'NDS'))..createSync();
+    File(p.join(subGba.path, 'a.gba')).writeAsBytesSync([1, 1, 1]);
+    File(p.join(subGba.path, 'b.gba')).writeAsBytesSync([2, 2, 2]);
+    File(p.join(subNds.path, 'c.nds')).writeAsBytesSync([3, 3, 3, 3]);
+
+    final peerRoot = Directory(p.join(tmpDir.path, 'peer_folder_srv'))..createSync();
+    final peerRoms = Directory(p.join(peerRoot.path, 'roms'))..createSync();
+    final peerBios = Directory(p.join(peerRoot.path, 'bios'))..createSync();
+    final peerCores = Directory(p.join(peerRoot.path, 'cores'))..createSync();
+    final peerSaves = Directory(p.join(peerRoot.path, 'saves'))..createSync();
+    final pulledRoot = Directory(p.join(tmpDir.path, 'pulled_folder'))..createSync();
+
+    final serverLan = LanTransferService();
+    final clientLan = LanTransferService();
+    addTearDown(() async {
+      await serverLan.stop();
+      clientLan.stopDiscovery();
+    });
+
+    final received = <String>[];
+    const folderPort = 18109;
+    await serverLan.start(
+      romsDir: peerRoms,
+      biosDir: peerBios,
+      coresDir: peerCores,
+      savesDir: peerSaves,
+      port: folderPort,
+      onFileReceived: (_, f) => received.add(p.relative(f.path, from: peerRoms.path)),
+    );
+
+    final pushFolderRes = await clientLan.sendFolderToPeer(
+      baseUrl: 'http://127.0.0.1:$folderPort',
+      targetType: 'rom',
+      folder: packDir,
+    );
+    expect(pushFolderRes.ok, isTrue);
+    expect(pushFolderRes.sent, 3);
+    expect(pushFolderRes.failed, 0);
+    expect(File(p.join(peerRoms.path, 'RomPack', 'GBA', 'a.gba')).existsSync(), isTrue);
+    expect(File(p.join(peerRoms.path, 'RomPack', 'NDS', 'c.nds')).readAsBytesSync(), [3, 3, 3, 3]);
+
+    final listRes = await clientLan.fetchPeerFiles(
+      baseUrl: 'http://127.0.0.1:$folderPort',
+      targetType: 'rom',
+    );
+    expect(listRes.ok, isTrue);
+    expect(listRes.files.length, 3);
+
+    final grouped = LanTransferService.groupRemoteFolders(listRes.files);
+    expect(grouped.length, 2); // RomPack/GBA and RomPack/NDS
+    final gbaFolder = grouped.firstWhere((f) => f.folderPath == 'RomPack/GBA');
+    expect(gbaFolder.fileCount, 2);
+
+    final pullFolderRes = await clientLan.pullFilesFromPeer(
+      baseUrl: 'http://127.0.0.1:$folderPort',
+      files: gbaFolder.files,
+      destDir: pulledRoot,
+      preserveSubdirs: true,
+    );
+    expect(pullFolderRes.ok, isTrue);
+    expect(pullFolderRes.pulled, 2);
+    expect(File(p.join(pulledRoot.path, 'RomPack', 'GBA', 'a.gba')).readAsBytesSync(), [1, 1, 1]);
+    expect(File(p.join(pulledRoot.path, 'RomPack', 'GBA', 'b.gba')).readAsBytesSync(), [2, 2, 2]);
+  });
 }

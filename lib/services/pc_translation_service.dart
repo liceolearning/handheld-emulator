@@ -93,6 +93,28 @@ class PcTranslationService {
     }
   }
 
+  /// Checks whether the device is currently connected to Wi-Fi (or Ethernet on desktop).
+  Future<bool> isWifiOrLanConnected() async {
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _channel.invokeMethod<bool>('isWifiConnected');
+        if (ok != null) return ok;
+      } catch (_) {}
+    }
+    try {
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.any,
+      );
+      for (final iface in interfaces) {
+        if (iface.addresses.any((a) => !a.isLoopback)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// Discovers 16KB-aligned Libretro cores bundled inside the signed Android APK/AAB
   /// (used by Google Play Store builds with zero runtime binary downloading).
   Future<Map<String, String>> discoverBundledAndroidCores() async {

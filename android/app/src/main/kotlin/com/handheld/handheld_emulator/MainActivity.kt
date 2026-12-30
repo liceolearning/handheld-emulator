@@ -1,7 +1,10 @@
 package com.handheld.handheld_emulator
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -26,6 +29,9 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "getBundledCores" -> {
                         result.success(discoverBundledCores())
+                    }
+                    "isWifiConnected" -> {
+                        result.success(checkWifiConnected())
                     }
                     "persistTreeUri" -> {
                         val uriStr = call.argument<String>("treeUri")
@@ -202,7 +208,7 @@ class MainActivity : FlutterActivity() {
                     scanSafDirectoryRecursive(treeUri, childId, childRel, extensions, destRoot, outList)
                 } else {
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (ext.isNotEmpty() && (extensions.isEmpty() || extensions.contains(ext))) {
+                    if (extensions.isEmpty() || (ext.isNotEmpty() && extensions.contains(ext))) {
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                         val outFile = File(destRoot, childRel)
                         outFile.parentFile?.mkdirs()
@@ -289,6 +295,28 @@ class MainActivity : FlutterActivity() {
                 packageManager.getPackageInfo(packageName, 0)
             }
             true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun checkWifiConnected(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val net = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            } else {
+                @Suppress("DEPRECATION")
+                val info = cm.activeNetworkInfo
+                @Suppress("DEPRECATION")
+                info != null && info.isConnected &&
+                    (info.type == ConnectivityManager.TYPE_WIFI ||
+                        info.type == ConnectivityManager.TYPE_ETHERNET)
+            }
         } catch (_: Exception) {
             false
         }
