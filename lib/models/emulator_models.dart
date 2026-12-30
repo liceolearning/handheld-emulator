@@ -81,6 +81,7 @@ enum ButtonOutputTargetType {
   joypad,
   keyboard,
   mouse,
+  macro,
 }
 
 class GamepadOutputTarget {
@@ -88,24 +89,47 @@ class GamepadOutputTarget {
     this.type = ButtonOutputTargetType.joypad,
     this.retroKeyCode = 0,
     this.mouseAction = '',
+    this.macroName = '',
+    this.macroButtonIds = const [],
+    this.macroIntervalMs = 60,
   });
 
   const GamepadOutputTarget.joypad()
       : type = ButtonOutputTargetType.joypad,
         retroKeyCode = 0,
-        mouseAction = '';
+        mouseAction = '',
+        macroName = '',
+        macroButtonIds = const [],
+        macroIntervalMs = 60;
 
   const GamepadOutputTarget.keyboard(this.retroKeyCode)
       : type = ButtonOutputTargetType.keyboard,
-        mouseAction = '';
+        mouseAction = '',
+        macroName = '',
+        macroButtonIds = const [],
+        macroIntervalMs = 60;
 
   const GamepadOutputTarget.mouse(this.mouseAction)
       : type = ButtonOutputTargetType.mouse,
-        retroKeyCode = 0;
+        retroKeyCode = 0,
+        macroName = '',
+        macroButtonIds = const [],
+        macroIntervalMs = 60;
+
+  const GamepadOutputTarget.macro({
+    required this.macroName,
+    required this.macroButtonIds,
+    this.macroIntervalMs = 60,
+  })  : type = ButtonOutputTargetType.macro,
+        retroKeyCode = 0,
+        mouseAction = '';
 
   final ButtonOutputTargetType type;
   final int retroKeyCode;
   final String mouseAction; // left, right, middle, moveUp, moveDown, moveLeft, moveRight
+  final String macroName;
+  final List<int> macroButtonIds;
+  final int macroIntervalMs;
 
   static const List<(String, String)> mouseActions = [
     ('left', '滑鼠左鍵'),
@@ -128,6 +152,9 @@ class GamepadOutputTarget {
           if (item.$1 == mouseAction) return item.$2;
         }
         return '滑鼠';
+      case ButtonOutputTargetType.macro:
+        final seq = macroButtonIds.map((b) => RetroButton.labels[b] ?? '$b').join('→');
+        return macroName.isNotEmpty ? '一鍵大招：$macroName' : '一鍵大招 ($seq)';
     }
   }
 
@@ -135,6 +162,9 @@ class GamepadOutputTarget {
         'type': type.name,
         'retroKeyCode': retroKeyCode,
         'mouseAction': mouseAction,
+        'macroName': macroName,
+        'macroButtonIds': macroButtonIds,
+        'macroIntervalMs': macroIntervalMs,
       };
 
   factory GamepadOutputTarget.fromJson(Map<String, dynamic> j) {
@@ -146,28 +176,36 @@ class GamepadOutputTarget {
       type: t,
       retroKeyCode: (j['retroKeyCode'] as int?) ?? 0,
       mouseAction: (j['mouseAction'] as String?) ?? '',
+      macroName: (j['macroName'] as String?) ?? '',
+      macroButtonIds: ((j['macroButtonIds'] as List?) ?? const []).cast<int>(),
+      macroIntervalMs: (j['macroIntervalMs'] as int?) ?? 60,
     );
   }
 }
 
-/// Maps logical keyboard / Bluetooth / USB gamepad key IDs to emulator actions,
-/// supports mapping gamepad buttons to Virtual Keyboard or Virtual Mouse,
+/// Maps logical keyboard & physical Bluetooth/USB gamepad buttons to emulator actions,
+/// supports mapping gamepad buttons to Virtual Keyboard, Virtual Mouse, or One-Tap Macro (一鍵大招),
 /// and supports per-button Single (單發) vs Turbo (連發) firing modes.
 class ControlMappingProfile {
   ControlMappingProfile({
     this.useCustomOverride = false,
     Map<String, int>? actionToKeyId,
+    Map<String, String>? actionToGamepadButton,
     Map<String, GamepadOutputTarget>? outputTargets,
     Set<String>? turboActions,
     this.turboIntervalMs = 65,
   })  : actionToKeyId = actionToKeyId ?? Map<String, int>.from(defaultBindings),
+        actionToGamepadButton =
+            actionToGamepadButton ?? Map<String, String>.from(defaultGamepadBindings),
         outputTargets = outputTargets ?? <String, GamepadOutputTarget>{},
         turboActions = turboActions ?? <String>{};
 
   bool useCustomOverride;
   // actionKey (e.g. 'up', 'a', 'quickSave', 'quickLoad') -> LogicalKeyboardKey.keyId
   final Map<String, int> actionToKeyId;
-  // actionKey -> output target (default joypad, OR virtual keyboard key, OR virtual mouse action)
+  // actionKey (e.g. 'a', 'b', 'r', 'l2') -> canonical physical gamepad button id ('a', 'b', 'r', 'l2'...)
+  final Map<String, String> actionToGamepadButton;
+  // actionKey -> output target (default joypad, keyboard key, mouse action, or one-tap macro)
   final Map<String, GamepadOutputTarget> outputTargets;
   // actionKeys set to Turbo (連發); absent keys are Single (單發)
   final Set<String> turboActions;
@@ -229,6 +267,24 @@ class ControlMappingProfile {
         'menu': LogicalKeyboardKey.escape.keyId,
       };
 
+  /// Out-of-the-box 1:1 physical gamepad bindings for Logitech F310, Xbox, DualSense, 8BitDo, etc.
+  static Map<String, String> get defaultGamepadBindings => {
+        'up': 'up',
+        'down': 'down',
+        'left': 'left',
+        'right': 'right',
+        'a': 'a',
+        'b': 'b',
+        'x': 'x',
+        'y': 'y',
+        'l': 'l',
+        'r': 'r',
+        'l2': 'l2',
+        'r2': 'r2',
+        'start': 'start',
+        'select': 'select',
+      };
+
   static String keyLabelForId(int? keyId) {
     if (keyId == null) return '未綁定';
     final key = LogicalKeyboardKey.findKeyByKeyId(keyId);
@@ -244,9 +300,17 @@ class ControlMappingProfile {
     return null;
   }
 
+  String? matchActionForGamepadButton(String button) {
+    for (final e in actionToGamepadButton.entries) {
+      if (e.value == button) return e.key;
+    }
+    return null;
+  }
+
   ControlMappingProfile copy({bool? useCustomOverride}) => ControlMappingProfile(
         useCustomOverride: useCustomOverride ?? this.useCustomOverride,
         actionToKeyId: Map<String, int>.from(actionToKeyId),
+        actionToGamepadButton: Map<String, String>.from(actionToGamepadButton),
         outputTargets: Map<String, GamepadOutputTarget>.from(outputTargets),
         turboActions: Set<String>.from(turboActions),
         turboIntervalMs: turboIntervalMs,
@@ -255,6 +319,7 @@ class ControlMappingProfile {
   Map<String, dynamic> toJson() => {
         'useCustomOverride': useCustomOverride,
         'actionToKeyId': actionToKeyId,
+        'actionToGamepadButton': actionToGamepadButton,
         'outputTargets': outputTargets.map((k, v) => MapEntry(k, v.toJson())),
         'turboActions': turboActions.toList(),
         'turboIntervalMs': turboIntervalMs,
@@ -266,6 +331,13 @@ class ControlMappingProfile {
     for (final e in raw.entries) {
       if (e.value is int) {
         map[e.key.toString()] = e.value as int;
+      }
+    }
+    final rawPad = (j['actionToGamepadButton'] as Map?) ?? const {};
+    final padMap = Map<String, String>.from(defaultGamepadBindings);
+    for (final e in rawPad.entries) {
+      if (e.value is String && (e.value as String).isNotEmpty) {
+        padMap[e.key.toString()] = e.value as String;
       }
     }
     final rawTargets = (j['outputTargets'] as Map?) ?? const {};
@@ -280,6 +352,7 @@ class ControlMappingProfile {
     return ControlMappingProfile(
       useCustomOverride: (j['useCustomOverride'] as bool?) ?? false,
       actionToKeyId: map,
+      actionToGamepadButton: padMap,
       outputTargets: targets,
       turboActions: turbos,
       turboIntervalMs: (j['turboIntervalMs'] as int?) ?? 65,

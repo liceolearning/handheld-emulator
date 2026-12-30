@@ -1,17 +1,24 @@
-# 掌機模擬器 (Handheld Emulator) v2.4.4 繁體中文說明書
+# 掌機模擬器 (Handheld Emulator) v2.4.5 繁體中文說明書
 
 > **語言 / Language**：**繁體中文 (README.zh-TW.md)** | [English (README.md)](./README.md)
 
 **掌機模擬器** 是一款專為 **Android 手機**、**Android 平板** 與 **Windows 11（64 位元）電腦** 打造的跨平台遊戲模擬器，採用 Flutter 介面搭配原生 C++ Libretro 核心宿主引擎（`libretro_host`）。
 
 - **永久免費、無廣告、無浮水印、無內購、無微信／QQ SDK**
-- **方案 B（非商業個人免費版）**：收錄 RetroArch Buildbot 經 6 秒實測通過之 60+ 免費核心，完整標註每個核心授權與 `Non-commercial` 註記，並永久移除封鎖 40 個不可用核心。
+- **非商業個人免費版**：收錄 RetroArch Buildbot 經 6 秒實測通過之 60+ 免費核心，完整標註每個核心授權與 `Non-commercial` 註記，並永久移除封鎖不可用核心。
 - **Android 架構開箱即玩說明（arm64-v8a）**：為避免 APK 體積過於龐大，本私人版 APK **刻意僅針對 64 位元 ARM（`arm64-v8a`）** 內建 25 個 16 KB 對齊開箱即玩核心（適用三星 A57、Realme C71 及主流現代 Android 手機與平板）。`armeabi-v7a` 與 `x86_64` 不隨 APK 內建核心，若有需要可於程式內下載對應架構核心或手動匯入。
 - **本機＋Google 雲端硬碟雙份存檔**：支援免 OAuth ZIP 備份還原、免 OAuth 同步資料夾鏡像，以及 Google Drive API 直接同步。
 
 ---
 
-## v2.4.4 安全與穩定性修正亮點（依 P1／P2／P3 靜態檢查清單全數完成）
+## v2.4.5 更新亮點（羅技 F310 完整支援、一鍵大招綁定手把、DOS／DOSV 日文遊戲修正）
+
+1. **實體手把（Logitech F310 / Xbox / 藍牙手把）原生支援與即時監測**：Android 加入原生 `KeyEvent`／`MotionEvent`（含類比扳機 L2／R2、十字鍵與搖桿）手把通道，Windows 11 加入原生 XInput 輪詢；`A / B / X / Y / L1 / L2 / R1 / R2 / START / SELECT` 即插即用並於手把診斷頁即時亮燈。
+2. **手把按鍵對映鍵盤與一鍵大招（如 R1）**：手把每個按鍵皆可直接對映至完整鍵盤（含 `A–Z`、`0–9`、`ESC`、`Y`、`N`、`ENTER`、`SPACE`、`F1–F12`，方便 DOS 遊戲如《金庸群俠傳》按 Y／ESC），或直接綁定自訂「一鍵大招組合鍵」（例如將波動拳 `↓→A` 綁定在 `R1`）。
+3. **DOS／DOSV 日文遊戲全面修正**：原生 C++ 引擎改為影格同步鍵盤佇列並保證每鍵至少按住 4 影格（約 66 ms），虛擬鍵盤支援 `SHFT / CTRL / ALT` 黏滯鎖定與 `:` 合成輸入，修正 DOSBox-Pure 虛擬鍵盤無反應問題；解壓 DOS／DOSV 壓縮檔時自動偵測 `DOSJP.COM` 等日文驅動與主程式，自動產生 `_he_dosv_boot.bat` 依序載入日文驅動再啟動遊戲，解決 DOSBox-SVN／DOSBox-core 停在 `C:\>` 與日文字顯示 `XXXX` 的問題。
+4. **介面精簡**：移除遊戲畫面上的「倒帶」與「1x」快捷鈕；移除「（宏按鍵）」與「方案 B」字樣。
+
+## v2.4.3–v2.4.4 安全與穩定性修正摘要
 
 1. **【P1】遊戲內存檔（SRAM）防遺失與原子寫入**：加入 `PopScope` 攔截返回鍵、切背景／暫停時立即寫入、遊戲中每 30 秒定時寫入與卸載遊戲前最後寫入，全程先寫暫存檔成功後再替換正式檔，避免返回或切背景遭系統回收導致進度遺失。
 2. **【P1】Wi-Fi 傳檔全面安全強化**：啟動伺服器時隨機產生**一次性 6 位數配對碼**並驗證所有 API；移除萬用 `Access-Control-Allow-Origin: *`；禁止遠端上傳可執行核心（`type=core` 回傳 HTTP 403）；覆蓋既有檔案前需確認（HTTP 409）；閒置 15 分鐘自動關閉伺服器。
@@ -59,13 +66,13 @@
 ## Windows 11 電腦版新手執行教學（`build_win11.bat`）
 
 ### 新手免安裝開發工具（直接執行雲端編譯版 EXE）
-1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.4-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.4` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
-2. **VC++ 執行元件說明**：v2.4.4 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.5-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.5` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
+2. **VC++ 執行元件說明**：v2.4.3 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 3. 之後只要把整個 `dist_win11`（或解壓後的資料夾）複製到另外 3 台 Win11 電腦，即可全部免安裝直接執行。
 
-### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.4-src.zip`）
+### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.5-src.zip`）
 1. 安裝 [Flutter SDK for Windows](https://docs.flutter.dev/get-started/install/windows)（解壓至 `C:\flutter`）與免費版 [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/)（勾選「使用 C++ 的桌面開發」）。
-2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.4-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
+2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.5-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
 
 ---
 

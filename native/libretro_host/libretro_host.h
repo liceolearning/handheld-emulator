@@ -50,6 +50,7 @@ HE_API void he_input_send_key(int32_t down, uint32_t retro_keycode,
                               uint32_t character);
 HE_API void he_input_set_mouse(int16_t dx, int16_t dy, int32_t left,
                                int32_t right, int32_t middle);
+HE_API uint32_t he_xinput_poll_mask(int32_t port);
 
 // Save States (Instant Save / Load)
 HE_API int32_t he_state_save_to_file(const char *state_path);

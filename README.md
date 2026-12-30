@@ -1,11 +1,11 @@
-# Handheld Emulator (`掌機模擬器`) v2.4.4
+# Handheld Emulator (`掌機模擬器`) v2.4.5
 
 > **Language / 語言**：English ([README.md](./README.md)) | **[繁體中文說明書 (README.zh-TW.md)](./README.zh-TW.md)**
 
 An ad-free, watermark-free, permanently free cross-platform game emulator for **Android Phones**, **Android Tablets**, and **Windows 11 (x64)** — built with Flutter and a custom native C++ Libretro host (`libretro_host`).
 
 - **Zero Ads / Zero Watermarks / Zero WeChat or QQ SDKs**
-- **Option B (Non-Commercial Personal Free Edition)**: Permanently free with transparent per-core license & `Non-commercial` badges.
+- **Non-Commercial Personal Free Edition**: Permanently free with transparent per-core license & `Non-commercial` badges.
 - **Android Architecture Scope (`arm64-v8a` Out-of-the-Box)**: To keep APK size compact (~112 MB), the personal APK intentionally bundles 25 pre-installed 16 KB-aligned cores **only for `arm64-v8a`** (64-bit ARM phones/tablets such as Samsung A57 and Realme C71). `armeabi-v7a` and `x86_64` do not bundle pre-installed cores (users on those ABIs can download or import cores in-app).
 - **Dual-Copy Saves (Local + Google Drive)**: Keep 1 copy locally on your device + 1 backup copy via Google Drive, with automatic atomic SRAM saving on back-button exit, backgrounding, 30-second periodic checkpoints, and game unload.
 
@@ -51,9 +51,9 @@ Ensure your phone and Windows 11 PC are on the **same Wi-Fi network**.
 ## Running & Building on Windows 11 (x64)
 
 ### Beginner Mode (Zero Developer Tools Needed)
-1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.4-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.4`, **verify its SHA-256 checksum**, extract to `dist_win11`, and launch immediately!
-2. **VC++ Runtime**: Starting in v2.4.4, the portable ZIP bundles official Microsoft Visual C++ 2015–2022 x64 CRT DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `concrt140.dll`) for clean Windows 11 machines. If needed on stripped-down systems, you can also install the official [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.5-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.5`, **verify its SHA-256 checksum**, extract to `dist_win11`, and launch immediately!
+2. **VC++ Runtime**: Starting in v2.4.3, the portable ZIP bundles official Microsoft Visual C++ 2015–2022 x64 CRT DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `concrt140.dll`) for clean Windows 11 machines. If needed on stripped-down systems, you can also install the official [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-### Local Compilation Mode (Requires Source Archive `handheld-emu-v2.4.4-src.zip`)
+### Local Compilation Mode (Requires Source Archive `handheld-emu-v2.4.5-src.zip`)
 1. Install [Flutter SDK](https://docs.flutter.dev/get-started/install/windows) (e.g., `C:\flutter`) and [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/) with **"Desktop development with C++"**.
-2. Extract the full source archive (`handheld-emu-v2.4.4-src.zip`, containing `lib/`, `android/`, `windows/`, `native/`, `pubspec.yaml`) and double-click **`build_win11.bat`** to compile `dist_win11\handheld_emulator.exe` + `libretro_host.dll`.
+2. Extract the full source archive (`handheld-emu-v2.4.5-src.zip`, containing `lib/`, `android/`, `windows/`, `native/`, `pubspec.yaml`) and double-click **`build_win11.bat`** to compile `dist_win11\handheld_emulator.exe` + `libretro_host.dll`.

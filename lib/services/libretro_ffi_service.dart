@@ -64,17 +64,23 @@ class RetroKey {
   static const int f8 = 289;
   static const int f9 = 290;
   static const int f10 = 291;
+  static const int f11 = 292;
+  static const int f12 = 293;
   static const int rshift = 303;
   static const int lshift = 304;
   static const int lctrl = 306;
   static const int lalt = 308;
 
   static const List<(String, int)> quickPickKeys = [
+    // Common DOS / PC action & confirmation keys (金庸群俠傳 Y/N/ESC/ENTER/SPACE)
     ('ENTER', enter),
     ('SPACE', space),
     ('ESC', escape),
+    ('Y', 121),
+    ('N', 110),
     ('TAB', tab),
     ('BACKSPACE', backspace),
+    ('DEL', delete),
     ('CTRL', lctrl),
     ('ALT', lalt),
     ('SHIFT', lshift),
@@ -82,26 +88,55 @@ class RetroKey {
     ('方向 ↓', down),
     ('方向 ←', left),
     ('方向 →', right),
-    ('Y', 121),
-    ('N', 110),
-    ('W', 119),
+    // Full A-Z alphabet
     ('A', 97),
-    ('S', 115),
+    ('B', 98),
+    ('C', 99),
     ('D', 100),
     ('E', 101),
+    ('F', 102),
+    ('G', 103),
+    ('H', 104),
+    ('I', 105),
+    ('J', 106),
+    ('K', 107),
+    ('L', 108),
+    ('M', 109),
+    ('O', 111),
+    ('P', 112),
     ('Q', 113),
-    ('Z', 122),
+    ('R', 114),
+    ('S', 115),
+    ('T', 116),
+    ('U', 117),
+    ('V', 118),
+    ('W', 119),
     ('X', 120),
+    ('Z', 122),
+    // Digits 0-9
     ('1', 49),
     ('2', 50),
     ('3', 51),
     ('4', 52),
+    ('5', 53),
+    ('6', 54),
+    ('7', 55),
+    ('8', 56),
+    ('9', 57),
+    ('0', 48),
+    // Function keys F1-F12
     ('F1', f1),
     ('F2', f2),
     ('F3', f3),
     ('F4', f4),
     ('F5', f5),
+    ('F6', f6),
+    ('F7', f7),
+    ('F8', f8),
+    ('F9', f9),
     ('F10', f10),
+    ('F11', f11),
+    ('F12', f12),
   ];
 
   static String labelForCode(int code) {
@@ -142,6 +177,7 @@ class LibretroFfiService {
   late final void Function(int, int) _setJoypadMask;
   late final void Function(int, int, int) _sendKey;
   late final void Function(int, int, int, int, int) _setMouse;
+  int Function(int)? _xinputPollMask;
   late final int Function(ffi.Pointer<Utf8>) _stateSave;
   late final int Function(ffi.Pointer<Utf8>) _stateLoad;
   late final int Function(ffi.Pointer<Utf8>) _sramSave;
@@ -194,6 +230,11 @@ class LibretroFfiService {
       _setJoypadMask = lib.lookupFunction<ffi.Void Function(ffi.Int32, ffi.Uint32), void Function(int, int)>('he_input_set_joypad_mask');
       _sendKey = lib.lookupFunction<ffi.Void Function(ffi.Int32, ffi.Uint32, ffi.Uint32), void Function(int, int, int)>('he_input_send_key');
       _setMouse = lib.lookupFunction<ffi.Void Function(ffi.Int16, ffi.Int16, ffi.Int32, ffi.Int32, ffi.Int32), void Function(int, int, int, int, int)>('he_input_set_mouse');
+      try {
+        _xinputPollMask = lib.lookupFunction<ffi.Uint32 Function(ffi.Int32), int Function(int)>('he_xinput_poll_mask');
+      } catch (_) {
+        _xinputPollMask = null;
+      }
       _stateSave = lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>), int Function(ffi.Pointer<Utf8>)>('he_state_save_to_file');
       _stateLoad = lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>), int Function(ffi.Pointer<Utf8>)>('he_state_load_from_file');
       _sramSave = lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>), int Function(ffi.Pointer<Utf8>)>('he_sram_save_to_file');
@@ -307,6 +348,11 @@ class LibretroFfiService {
     if (_nativeAvailable) {
       _setMouse(dx, dy, left, right, middle);
     }
+  }
+
+  int pollXInputMask(int port) {
+    if (!_nativeAvailable || _xinputPollMask == null) return 0;
+    return _xinputPollMask!(port);
   }
 
   bool saveState(String path) {

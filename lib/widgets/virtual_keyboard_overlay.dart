@@ -1,9 +1,13 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../services/libretro_ffi_service.dart';
 
 /// Compact, responsive on-screen Virtual Keyboard + Virtual Mouse Touchpad
-/// designed for DOSBox-Pure, ScummVM, and retro computer cores.
-class VirtualKeyboardOverlay extends StatelessWidget {
+/// designed for DOSBox-Pure, DOSBox-SVN, DOSBox-core, ScummVM, and retro computer cores.
+///
+/// Features sticky-toggleable SHIFT / CTRL / ALT modifiers, pressed visual highlights,
+/// and proper scancode forwarding backed by the native C++ multi-frame key-hold queue.
+class VirtualKeyboardOverlay extends StatefulWidget {
   const VirtualKeyboardOverlay({
     super.key,
     required this.onKeyEvent,
@@ -16,6 +20,16 @@ class VirtualKeyboardOverlay extends StatelessWidget {
   final void Function(int dx, int dy) onMouseMove;
   final void Function({int left, int right, int middle}) onMouseButton;
   final VoidCallback onHide;
+
+  @override
+  State<VirtualKeyboardOverlay> createState() => _VirtualKeyboardOverlayState();
+}
+
+class _VirtualKeyboardOverlayState extends State<VirtualKeyboardOverlay> {
+  final Set<int> _pressedKeys = <int>{};
+  bool _shiftLocked = false;
+  bool _ctrlLocked = false;
+  bool _altLocked = false;
 
   static const List<List<(String, int, int)>> _rows = [
     [
@@ -96,6 +110,60 @@ class VirtualKeyboardOverlay extends StatelessWidget {
     ],
   ];
 
+  bool _isModifierKey(int code) =>
+      code == RetroKey.lshift || code == RetroKey.lctrl || code == RetroKey.lalt;
+
+  bool _isModifierActive(int code) {
+    if (code == RetroKey.lshift) return _shiftLocked;
+    if (code == RetroKey.lctrl) return _ctrlLocked;
+    if (code == RetroKey.lalt) return _altLocked;
+    return false;
+  }
+
+  void _toggleModifier(int code) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (code == RetroKey.lshift) {
+        _shiftLocked = !_shiftLocked;
+        widget.onKeyEvent(_shiftLocked, RetroKey.lshift, 0);
+      } else if (code == RetroKey.lctrl) {
+        _ctrlLocked = !_ctrlLocked;
+        widget.onKeyEvent(_ctrlLocked, RetroKey.lctrl, 0);
+      } else if (code == RetroKey.lalt) {
+        _altLocked = !_altLocked;
+        widget.onKeyEvent(_altLocked, RetroKey.lalt, 0);
+      }
+    });
+  }
+
+  void _handleKeyDown(int keyCode, int charCode) {
+    if (_isModifierKey(keyCode)) {
+      _toggleModifier(keyCode);
+      return;
+    }
+    HapticFeedback.selectionClick();
+    setState(() => _pressedKeys.add(keyCode));
+    var effectiveChar = charCode;
+    if (_shiftLocked && charCode >= 97 && charCode <= 122) {
+      effectiveChar = charCode - 32; // Uppercase ASCII when SHIFT locked
+    }
+    widget.onKeyEvent(true, keyCode, effectiveChar);
+  }
+
+  void _handleKeyUp(int keyCode, int charCode) {
+    if (_isModifierKey(keyCode)) return;
+    setState(() => _pressedKeys.remove(keyCode));
+    widget.onKeyEvent(false, keyCode, 0);
+  }
+
+  @override
+  void dispose() {
+    if (_shiftLocked) widget.onKeyEvent(false, RetroKey.lshift, 0);
+    if (_ctrlLocked) widget.onKeyEvent(false, RetroKey.lctrl, 0);
+    if (_altLocked) widget.onKeyEvent(false, RetroKey.lalt, 0);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -110,11 +178,11 @@ class VirtualKeyboardOverlay extends StatelessWidget {
           // Top bar: Virtual Mouse Touchpad + Left/Right Click + Hide button
           Row(
             children: [
-              _mouseBtn('左鍵', (down) => onMouseButton(left: down ? 1 : 0)),
+              _mouseBtn('左鍵', (down) => widget.onMouseButton(left: down ? 1 : 0)),
               const SizedBox(width: 6),
               Expanded(
                 child: GestureDetector(
-                  onPanUpdate: (d) => onMouseMove(
+                  onPanUpdate: (d) => widget.onMouseMove(
                     (d.delta.dx * 1.8).round(),
                     (d.delta.dy * 1.8).round(),
                   ),
@@ -135,10 +203,10 @@ class VirtualKeyboardOverlay extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              _mouseBtn('右鍵', (down) => onMouseButton(right: down ? 1 : 0)),
+              _mouseBtn('右鍵', (down) => widget.onMouseButton(right: down ? 1 : 0)),
               const SizedBox(width: 6),
               InkWell(
-                onTap: onHide,
+                onTap: widget.onHide,
                 borderRadius: BorderRadius.circular(8),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -162,21 +230,30 @@ class VirtualKeyboardOverlay extends StatelessWidget {
               child: Row(
                 children: row.map((k) {
                   final flex = k.$1 == 'SPACE' ? 2 : 1;
+                  final isModActive = _isModifierActive(k.$2);
+                  final isPressed = _pressedKeys.contains(k.$2) || isModActive;
                   return Expanded(
                     flex: flex,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 1.5),
                       child: Listener(
-                        onPointerDown: (_) => onKeyEvent(true, k.$2, k.$3),
-                        onPointerUp: (_) => onKeyEvent(false, k.$2, k.$3),
-                        onPointerCancel: (_) => onKeyEvent(false, k.$2, k.$3),
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: (_) => _handleKeyDown(k.$2, k.$3),
+                        onPointerUp: (_) => _handleKeyUp(k.$2, k.$3),
+                        onPointerCancel: (_) => _handleKeyUp(k.$2, k.$3),
                         child: Container(
                           height: 30,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
-                            color: const Color(0xFF232B3A),
+                            color: isModActive
+                                ? const Color(0xFFEA580C)
+                                : isPressed
+                                    ? const Color(0xFF3B82F6)
+                                    : const Color(0xFF232B3A),
                             borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: Colors.white12),
+                            border: Border.all(
+                              color: isPressed ? Colors.white70 : Colors.white12,
+                            ),
                           ),
                           child: Text(
                             k.$1,
@@ -203,6 +280,7 @@ class VirtualKeyboardOverlay extends StatelessWidget {
 
   Widget _mouseBtn(String label, void Function(bool down) onToggle) {
     return Listener(
+      behavior: HitTestBehavior.opaque,
       onPointerDown: (_) => onToggle(true),
       onPointerUp: (_) => onToggle(false),
       onPointerCancel: (_) => onToggle(false),

@@ -13,10 +13,13 @@ import 'package:handheld_emulator/main.dart';
 import 'package:handheld_emulator/models/console_system.dart';
 import 'package:handheld_emulator/models/emulator_models.dart';
 import 'package:handheld_emulator/screens/game_play_screen.dart';
+import 'package:handheld_emulator/screens/tools_screens.dart';
 import 'package:handheld_emulator/services/app_controller.dart';
 import 'package:handheld_emulator/services/core_download_service.dart';
 import 'package:handheld_emulator/services/free_games_service.dart';
+import 'package:handheld_emulator/services/gamepad_input_service.dart';
 import 'package:handheld_emulator/services/lan_transfer_service.dart';
+import 'package:handheld_emulator/services/libretro_ffi_service.dart';
 import 'package:handheld_emulator/services/netplay_service.dart';
 
 void main() {
@@ -1058,6 +1061,133 @@ void main() {
       expect(clearRes.removedGames, 1);
       expect(f2.existsSync(), isFalse);
       expect(await controller.listInternalDefaultRomFiles(), isEmpty);
+    });
+  });
+
+  testWidgets('v2.4.5 UI cleanup, Logitech F310 gamepad/macro/keyboard mapping & DOS/DOSV auto-boot',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v245_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await tester.runAsync(() => controller.initialize(overrideAppDataDir: tmpDir));
+
+    // 1. Item 2: （宏按鍵） removed from macro_title
+    expect(AppStrings(AppLanguage.zhTW).t('macro_title'), '一鍵大招與連發設定');
+    expect(AppStrings(AppLanguage.zhTW).t('macro_title'), isNot(contains('宏按鍵')));
+    expect(AppStrings(AppLanguage.zhCN).t('macro_title'), '一键大招与连发设置');
+
+    // 2. Item 3 & 4: Logitech F310 button mapping, keyboard Y/ESC targets, and R1 one-tap macro binding
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonA), 'a');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonB), 'b');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonX), 'x');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonY), 'y');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonLeft1), 'l');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonRight1), 'r');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonLeft2), 'l2');
+    expect(GamepadInputService.buttonFromFlutterKey(LogicalKeyboardKey.gameButtonRight2), 'r2');
+
+    // Verify full keyboard target list includes Y (121) and ESC (27) for DOS games
+    expect(RetroKey.quickPickKeys.any((k) => k.$1 == 'Y' && k.$2 == 121), isTrue);
+    expect(RetroKey.quickPickKeys.any((k) => k.$1 == 'ESC' && k.$2 == RetroKey.escape), isTrue);
+
+    final profile = ControlMappingProfile();
+    expect(profile.matchActionForGamepadButton('a'), 'a');
+    expect(profile.matchActionForGamepadButton('r'), 'r');
+    expect(profile.matchActionForGamepadButton('l2'), 'l2');
+    expect(profile.matchActionForGamepadButton('r2'), 'r2');
+
+    profile.outputTargets['y'] = const GamepadOutputTarget.keyboard(121);
+    profile.outputTargets['x'] = const GamepadOutputTarget.keyboard(RetroKey.escape);
+    profile.outputTargets['r'] = const GamepadOutputTarget.macro(
+      macroName: '波動拳',
+      macroButtonIds: [RetroButton.down, RetroButton.right, RetroButton.a],
+      macroIntervalMs: 55,
+    );
+    final roundTripped = ControlMappingProfile.fromJson(profile.toJson());
+    expect(roundTripped.targetForAction('y').type, ButtonOutputTargetType.keyboard);
+    expect(roundTripped.targetForAction('y').retroKeyCode, 121);
+    expect(roundTripped.targetForAction('x').retroKeyCode, RetroKey.escape);
+    expect(roundTripped.targetForAction('r').type, ButtonOutputTargetType.macro);
+    expect(roundTripped.targetForAction('r').macroName, '波動拳');
+    expect(roundTripped.targetForAction('r').macroButtonIds,
+        [RetroButton.down, RetroButton.right, RetroButton.a]);
+    expect(roundTripped.targetForAction('r').macroIntervalMs, 55);
+
+    // 3. Item 1: Gameplay screen portrait HUD removes 倒帶 & 1x buttons
+    final demoGame = controller.createDemoGame(consoleId: 'dos');
+    await tester.binding.setSurfaceSize(const Size(412, 915));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      home: GamePlayScreen(controller: controller, game: demoGame, allowDemoFallback: true),
+    ));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('倒帶'), findsNothing);
+    expect(find.text('1x'), findsNothing);
+    expect(find.text('選單'), findsOneWidget);
+
+    // 4. Item 3 UI: GamepadDiagnosticScreen displays A/B/X/Y/L1/L2/R1/R2 chips
+    await tester.pumpWidget(MaterialApp(
+      home: GamepadDiagnosticScreen(controller: controller),
+    ));
+    await tester.pumpAndSettle();
+    for (final lbl in ['A', 'B', 'X', 'Y', 'L1', 'L2', 'R1', 'R2']) {
+      expect(find.text(lbl), findsWidgets);
+    }
+
+    // 5. Item 5: CoreBiosManagerScreen does NOT show 方案 B
+    await tester.pumpWidget(MaterialApp(
+      home: CoreBiosManagerScreen(controller: controller),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('方案 B'), findsNothing);
+    expect(find.textContaining('方案B'), findsNothing);
+
+    // 6. Items 6-10: DOS/DOSV auto-launcher generates _he_dosv_boot.bat running DOSJP.COM -> TAIKOU2.EXE
+    await tester.runAsync(() async {
+      // Case A: ZIP with DOSJP.COM + TAIKOU2.EXE (no .bat) -> all cores get _he_dosv_boot.bat
+      final dosvArchive = Archive()
+        ..addFile(ArchiveFile('TAIKOU2/DOSJP.COM', 12, utf8.encode('DOSJPLUS_TSR')))
+        ..addFile(ArchiveFile('TAIKOU2/SETUP.EXE', 10, utf8.encode('SETUP_UTIL')))
+        ..addFile(ArchiveFile('TAIKOU2/TAIKOU2.EXE', 64, List<int>.filled(64, 0x90)));
+      final dosvZip = File(p.join(tmpDir.path, 'TAIKOU2.zip'))
+        ..writeAsBytesSync(ZipEncoder().encode(dosvArchive));
+
+      final dosvGame = GameEntry(
+        id: 'dosv_taikou2',
+        title: '太閤立志傳2',
+        consoleId: 'dos',
+        romPath: dosvZip.path,
+        romHash: 'taikou2_hash_a',
+      );
+
+      // Test DOSBox-SVN / DOSBox-core (no zip support, supports exe|com|bat|conf)
+      final svnBoot = controller.prepareRomPathForCore(dosvGame, 'exe|com|bat|conf');
+      expect(p.basename(svnBoot).toLowerCase(), '_he_dosv_boot.bat');
+      final batBody = File(svnBoot).readAsStringSync();
+      expect(batBody, contains('DOSJP.COM\r\nTAIKOU2.EXE\r\n'));
+
+      // Test DOSBox-Pure (supports zip|exe|com|bat) -> also wraps DOS/V TSR + EXE into _he_dosv_boot.bat
+      final pureBoot = controller.prepareRomPathForCore(dosvGame, 'zip|dosz|exe|com|bat|conf');
+      expect(p.basename(pureBoot).toLowerCase(), '_he_dosv_boot.bat');
+
+      // Case B: ZIP that ALREADY has PLAY.BAT calling DOSJP.COM -> DOSBox-SVN picks PLAY.BAT (not DOSJP.COM!)
+      final dosvBatArchive = Archive()
+        ..addFile(ArchiveFile('TAIKOU2/DOSJP.COM', 12, utf8.encode('DOSJPLUS_TSR')))
+        ..addFile(ArchiveFile('TAIKOU2/TAIKOU2.EXE', 64, List<int>.filled(64, 0x90)))
+        ..addFile(ArchiveFile('TAIKOU2/PLAY.BAT', 24, utf8.encode('DOSJP.COM\r\nTAIKOU2.EXE\r\n')));
+      final dosvBatZip = File(p.join(tmpDir.path, 'TAIKOU2_with_bat.zip'))
+        ..writeAsBytesSync(ZipEncoder().encode(dosvBatArchive));
+      final dosvBatGame = GameEntry(
+        id: 'dosv_taikou2_bat',
+        title: '太閤立志傳2',
+        consoleId: 'dos',
+        romPath: dosvBatZip.path,
+        romHash: 'taikou2_hash_b',
+      );
+      final svnBatBoot = controller.prepareRomPathForCore(dosvBatGame, 'exe|com|bat|conf');
+      expect(p.basename(svnBatBoot).toUpperCase(), 'PLAY.BAT');
     });
   });
 }

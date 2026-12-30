@@ -681,12 +681,240 @@ class AppController extends ChangeNotifier {
     'iso',
     'img',
     'bin',
+    'conf',
+    'bat',
+    'exe',
+    'com',
   ];
+
+  static const Set<String> _dosTsrDrivers = {
+    'dosjp.com',
+    'dosv.com',
+    'dosvfont.com',
+    'jfont.com',
+    'dispv.com',
+    'chej.com',
+    'vtext.com',
+    'fontx.com',
+    'dosvsv.com',
+    'et3.com',
+    'et24.com',
+    'kc.com',
+  };
+
+  static const Set<String> _dosUtilityNames = {
+    'setup.exe',
+    'setup.com',
+    'setup.bat',
+    'install.exe',
+    'install.com',
+    'install.bat',
+    'setsound.exe',
+    'setsound.com',
+    'config.exe',
+    'config.com',
+    'config.bat',
+    'sound.exe',
+    'sndsetup.exe',
+    'mouse.com',
+    'mouse.exe',
+    'ctmouse.exe',
+    'ctmouse.com',
+    'dos4gw.exe',
+    'dos32a.exe',
+    'cwsdpmi.exe',
+    'himem.sys',
+    'emm386.exe',
+    'smartdrv.exe',
+    'command.com',
+    'uninst.exe',
+    'uninstall.exe',
+    'readme.exe',
+    'readme.com',
+  };
+
+  static bool _isDosTsrDriver(String fileNameLower) =>
+      _dosTsrDrivers.contains(fileNameLower);
+
+  static bool _isDosUtility(String fileNameLower) =>
+      _dosUtilityNames.contains(fileNameLower) ||
+      fileNameLower.startsWith('_he_') ||
+      fileNameLower.startsWith('uninst') ||
+      fileNameLower.startsWith('setup') ||
+      fileNameLower.startsWith('install');
+
+  /// Smart DOS / DOS/V launcher picker for extracted `.zip` archives.
+  ///
+  /// Fixes two classic DOS/V issues:
+  /// 1. Picking `DOSJP.COM` alphabetically (stops at `C:\>` after TSR install).
+  /// 2. Launching the game `.EXE` without loading `DOSJP.COM` first (renders `XXXXXXXX`).
+  ///
+  /// If a DOS/V TSR driver (e.g. `DOSJP.COM`) coexists with a main game executable
+  /// and no `.bat` invokes both, generates `_he_dosv_boot.bat` (CRLF) in that
+  /// directory to load the TSR first and then launch the game automatically.
+  static String? resolveDosExtractedBootPath(
+    List<File> files,
+    Set<String> allowedExts, {
+    String? gameTitleHint,
+  }) {
+    final existing = files.where((f) => f.existsSync() && f.lengthSync() > 0).toList();
+    if (existing.isEmpty) return null;
+
+    bool isAllowed(String ext) => allowedExts.isEmpty || allowedExts.contains(ext);
+
+    // 1. Existing .conf file (highest priority if core allows conf)
+    if (isAllowed('conf')) {
+      final confs = existing
+          .where((f) => p.extension(f.path).toLowerCase() == '.conf')
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      if (confs.isNotEmpty) return confs.first.path;
+    }
+
+    // Detect any DOS/V CJK TSR driver (e.g. DOSJP.COM)
+    final tsrFiles = existing.where((f) {
+      final base = p.basename(f.path).toLowerCase();
+      return _isDosTsrDriver(base);
+    }).toList();
+
+    // Collect candidate game .bat files (excluding setup/install/_he_*)
+    final batFiles = existing.where((f) {
+      final base = p.basename(f.path).toLowerCase();
+      return base.endsWith('.bat') && !_isDosUtility(base);
+    }).toList();
+
+    // Collect candidate main game executables (.exe / .com, excluding TSRs & utilities)
+    final gameExes = existing.where((f) {
+      final base = p.basename(f.path).toLowerCase();
+      final ext = p.extension(base).replaceFirst('.', '');
+      if (ext != 'exe' && ext != 'com') return false;
+      if (_isDosTsrDriver(base) || _isDosUtility(base)) return false;
+      return true;
+    }).toList();
+
+    final titleNorm = (gameTitleHint ?? '')
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+    int scoreEntry(File f) {
+      final base = p.basename(f.path).toLowerCase();
+      final stem = p.basenameWithoutExtension(base);
+      final parentNorm = p.basename(f.parent.path).toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      var score = 0;
+      if (stem == 'play' || stem == 'start' || stem == 'go' || stem == 'run' || stem == 'game') {
+        score += 40;
+      }
+      if (parentNorm.isNotEmpty && stem == parentNorm) {
+        score += 50;
+      }
+      if (titleNorm.isNotEmpty && (stem == titleNorm || titleNorm.contains(stem) || stem.contains(titleNorm))) {
+        score += 35;
+      }
+      if (base.endsWith('.bat')) score += 20;
+      if (base.endsWith('.exe')) score += 10;
+      return score;
+    }
+
+    batFiles.sort((a, b) {
+      final sc = scoreEntry(b).compareTo(scoreEntry(a));
+      return sc != 0 ? sc : a.path.compareTo(b.path);
+    });
+    gameExes.sort((a, b) {
+      final sc = scoreEntry(b).compareTo(scoreEntry(a));
+      if (sc != 0) return sc;
+      // Prefer larger main executable over tiny helper stubs
+      return b.lengthSync().compareTo(a.lengthSync());
+    });
+
+    // 2. If a DOS/V TSR driver exists (e.g. DOSJP.COM):
+    if (tsrFiles.isNotEmpty && isAllowed('bat')) {
+      final tsr = tsrFiles.first;
+      final tsrDir = tsr.parent.path;
+      final tsrBase = p.basename(tsr.path);
+      final tsrStemLower = p.basenameWithoutExtension(tsrBase).toLowerCase();
+
+      // Check if an existing .bat in the same directory already invokes the TSR driver
+      for (final bat in batFiles) {
+        if (bat.parent.path == tsrDir) {
+          try {
+            final content = bat.readAsStringSync().toLowerCase();
+            if (content.contains(tsrStemLower)) {
+              return bat.path;
+            }
+          } catch (_) {}
+        }
+      }
+
+      // Otherwise pick the best launch target in the same directory (prefer .bat, else main .exe/.com)
+      final sameDirBat = batFiles.where((f) => f.parent.path == tsrDir).toList();
+      final sameDirExe = gameExes.where((f) => f.parent.path == tsrDir).toList();
+      final launchTarget = sameDirBat.isNotEmpty
+          ? sameDirBat.first
+          : (sameDirExe.isNotEmpty ? sameDirExe.first : null);
+
+      if (launchTarget != null) {
+        final targetBase = p.basename(launchTarget.path);
+        final isBatTarget = targetBase.toLowerCase().endsWith('.bat');
+        final autoBat = File(p.join(tsrDir, '_he_dosv_boot.bat'));
+        final script = '@echo off\r\n'
+            '$tsrBase\r\n'
+            '${isBatTarget ? 'call $targetBase' : targetBase}\r\n';
+        autoBat.writeAsStringSync(script, flush: true);
+        return autoBat.path;
+      }
+    }
+
+    // 3. No DOS/V TSR auto-wrap needed: prefer .bat -> main .exe -> .com
+    if (isAllowed('bat') && batFiles.isNotEmpty) {
+      return batFiles.first.path;
+    }
+    for (final exe in gameExes) {
+      final ext = p.extension(exe.path).toLowerCase().replaceFirst('.', '');
+      if (isAllowed(ext)) return exe.path;
+    }
+    return _pickPreferredExtractedRom(existing, allowedExts);
+  }
+
+  static bool _zipNeedsDosVAutoBoot(Archive archive) {
+    var hasTsr = false;
+    var hasGameExe = false;
+    var hasBatInvokingTsr = false;
+    final tsrStems = <String>[];
+
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final base = p.posix.basename(entry.name).toLowerCase();
+      if (_isDosTsrDriver(base)) {
+        hasTsr = true;
+        tsrStems.add(p.posix.basenameWithoutExtension(base));
+      } else if ((base.endsWith('.exe') || base.endsWith('.com')) && !_isDosUtility(base)) {
+        hasGameExe = true;
+      }
+    }
+    if (!hasTsr || !hasGameExe) return false;
+
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final base = p.posix.basename(entry.name).toLowerCase();
+      if (base.endsWith('.bat') && !_isDosUtility(base)) {
+        try {
+          final text = utf8.decode(entry.content as List<int>, allowMalformed: true).toLowerCase();
+          if (tsrStems.any((s) => text.contains(s))) {
+            hasBatInvokingTsr = true;
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+    return !hasBatInvokingTsr;
+  }
 
   static String? _pickPreferredExtractedRom(List<File> files, Set<String> allowedExts) {
     final matching = files.where((f) {
       final ext = p.extension(f.path).toLowerCase().replaceFirst('.', '');
-      return allowedExts.contains(ext) && f.existsSync() && f.lengthSync() > 0;
+      return (allowedExts.isEmpty || allowedExts.contains(ext)) &&
+          f.existsSync() &&
+          f.lengthSync() > 0;
     }).toList();
     if (matching.isEmpty) return null;
 
@@ -706,9 +934,10 @@ class AppController extends ChangeNotifier {
 
   /// Auto-extracts `.zip` ROM archives when the loaded Libretro core does NOT
   /// natively support `.zip` (for example PS1 `.cue` + multi-`.bin`, NDS `.nds`,
-  /// GBA, SNES, etc.). Safely extracts ALL files inside the archive (preventing
-  /// ZIP-slip), verifies cache completeness via a manifest file, and prioritizes
-  /// index files (`.m3u`, `.cue`, `.gdi`, `.ccd`) over raw `.bin` tracks.
+  /// DOSBox-SVN/core/X, GBA, SNES, etc.), OR when a DOS/V archive contains a
+  /// Japanese TSR driver (`DOSJP.COM`) + game `.EXE` without a launcher `.BAT`.
+  /// Safely extracts ALL files inside the archive (preventing ZIP-slip), verifies
+  /// cache completeness via a manifest file, and prioritizes index/launcher files.
   String prepareRomPathForCore(GameEntry game, String coreValidExtensions) {
     final romPath = game.romPath;
     if (romPath.isEmpty || !romPath.toLowerCase().endsWith('.zip')) {
@@ -720,15 +949,37 @@ class AppController extends ChangeNotifier {
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toSet();
-    if (exts.isEmpty || exts.contains('zip')) {
-      return romPath;
-    }
     final zipFile = File(romPath);
     if (!zipFile.existsSync()) return romPath;
+
+    final isDosGame = game.consoleId == 'dos';
+    Archive? preDecodedArchive;
+    if (exts.isEmpty || exts.contains('zip')) {
+      if (!isDosGame) return romPath;
+      // Even for DOSBox-Pure (which natively supports .zip), check if this is a
+      // DOS/V archive with DOSJP.COM + game .EXE lacking a launcher .BAT.
+      try {
+        final decoded = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
+        if (!_zipNeedsDosVAutoBoot(decoded)) {
+          return romPath;
+        }
+        preDecodedArchive = decoded;
+      } catch (_) {
+        return romPath;
+      }
+    }
+
     try {
       final cacheDir = Directory(p.join(appDataDir!.path, 'zip_cache', game.romHash));
       final cacheRoot = p.normalize(cacheDir.absolute.path);
       final manifestFile = File(p.join(cacheRoot, '.he_zip_manifest.json'));
+
+      String? pickBoot(List<File> files) {
+        if (isDosGame) {
+          return resolveDosExtractedBootPath(files, exts, gameTitleHint: game.title);
+        }
+        return _pickPreferredExtractedRom(files, exts);
+      }
 
       // Check existing cache completeness against manifest
       if (cacheDir.existsSync() && manifestFile.existsSync()) {
@@ -756,7 +1007,7 @@ class AppController extends ChangeNotifier {
               cachedFiles.add(f);
             }
             if (complete) {
-              final preferred = _pickPreferredExtractedRom(cachedFiles, exts);
+              final preferred = pickBoot(cachedFiles);
               if (preferred != null) return preferred;
             }
           }
@@ -770,7 +1021,7 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
 
-      final archive = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
+      final archive = preDecodedArchive ?? ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
       final extractedFiles = <File>[];
       final manifestEntries = <Map<String, dynamic>>[];
 
@@ -795,7 +1046,7 @@ class AppController extends ChangeNotifier {
         );
       }
 
-      final preferred = _pickPreferredExtractedRom(extractedFiles, exts);
+      final preferred = pickBoot(extractedFiles);
       if (preferred != null) return preferred;
     } catch (_) {
       // Fall back to original zip path if extraction fails

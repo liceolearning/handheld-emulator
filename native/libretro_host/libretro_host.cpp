@@ -483,7 +483,16 @@ struct HostState {
   int16_t pointer_x = 0;
   int16_t pointer_y = 0;
   int32_t pointer_pressed = 0;
+  struct QueuedKeyEvent {
+    bool down;
+    uint32_t keycode;
+    uint32_t character;
+    uint16_t modifiers;
+  };
   std::unordered_map<uint32_t, bool> key_down;
+  std::deque<QueuedKeyEvent> key_event_queue;
+  std::unordered_map<uint32_t, int32_t> key_hold_frames;
+  std::unordered_map<uint32_t, bool> key_release_pending;
   int16_t mouse_dx = 0;
   int16_t mouse_dy = 0;
   int32_t mouse_left = 0;
@@ -878,6 +887,116 @@ int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned 
   return 0;
 }
 
+uint16_t current_key_modifiers_locked() {
+  uint16_t mods = 0;
+  if (g_host.key_down[303] || g_host.key_down[304]) mods |= 0x0001;  // RETROKMOD_SHIFT
+  if (g_host.key_down[305] || g_host.key_down[306]) mods |= 0x0002;  // RETROKMOD_CTRL
+  if (g_host.key_down[307] || g_host.key_down[308]) mods |= 0x0004;  // RETROKMOD_ALT
+  return mods;
+}
+
+void clear_keyboard_state_locked() {
+  g_host.key_down.clear();
+  g_host.key_event_queue.clear();
+  g_host.key_hold_frames.clear();
+  g_host.key_release_pending.clear();
+}
+
+void enqueue_single_key_locked(bool down, uint32_t retro_keycode, uint32_t character) {
+  if (down) {
+    g_host.key_release_pending[retro_keycode] = false;
+    if (!g_host.key_down[retro_keycode]) {
+      g_host.key_down[retro_keycode] = true;
+      // Hold every key press for at least 4 emulated frames (~66 ms) so DOS BIOS
+      // INT 16h / IRQ1 keyboard polling & DOS/V TSR drivers never drop quick taps.
+      g_host.key_hold_frames[retro_keycode] = 4;
+      g_host.key_event_queue.push_back(
+          {true, retro_keycode, character, current_key_modifiers_locked()});
+    } else if (g_host.key_hold_frames[retro_keycode] < 2) {
+      g_host.key_hold_frames[retro_keycode] = 2;
+    }
+  } else {
+    if (g_host.key_down[retro_keycode]) {
+      if (g_host.key_hold_frames[retro_keycode] > 0) {
+        g_host.key_release_pending[retro_keycode] = true;
+      } else {
+        g_host.key_down[retro_keycode] = false;
+        g_host.key_event_queue.push_back(
+            {false, retro_keycode, 0, current_key_modifiers_locked()});
+      }
+    }
+  }
+}
+
+void flush_keyboard_before_run_locked() {
+  if (g_host.key_event_queue.empty()) return;
+  auto batch = std::move(g_host.key_event_queue);
+  g_host.key_event_queue.clear();
+  if (!g_host.keyboard_cb) return;
+  for (const auto &ev : batch) {
+    g_host.keyboard_cb(ev.down, ev.keycode, ev.character, ev.modifiers);
+  }
+}
+
+void tick_keyboard_after_run_locked() {
+  if (g_host.key_hold_frames.empty()) return;
+  std::vector<uint32_t> to_release;
+  for (auto &kv : g_host.key_hold_frames) {
+    if (kv.second > 0) {
+      kv.second--;
+    }
+    if (kv.second <= 0 && g_host.key_release_pending[kv.first]) {
+      to_release.push_back(kv.first);
+    }
+  }
+  for (uint32_t keycode : to_release) {
+    g_host.key_release_pending[keycode] = false;
+    g_host.key_down[keycode] = false;
+    g_host.key_event_queue.push_back(
+        {false, keycode, 0, current_key_modifiers_locked()});
+  }
+}
+
+#ifdef _WIN32
+struct HeXInputGamepad {
+  WORD wButtons;
+  BYTE bLeftTrigger;
+  BYTE bRightTrigger;
+  SHORT sThumbLX;
+  SHORT sThumbLY;
+  SHORT sThumbRX;
+  SHORT sThumbRY;
+};
+
+struct HeXInputState {
+  DWORD dwPacketNumber;
+  HeXInputGamepad Gamepad;
+};
+
+using FnXInputGetState = DWORD(WINAPI *)(DWORD, HeXInputState *);
+
+FnXInputGetState resolve_xinput_get_state() {
+  static std::atomic<bool> initialized{false};
+  static FnXInputGetState fn = nullptr;
+  if (!initialized.load(std::memory_order_acquire)) {
+    static const char *kDlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
+    for (const char *name : kDlls) {
+      HMODULE mod = LoadLibraryA(name);
+      if (mod) {
+        auto sym = reinterpret_cast<FnXInputGetState>(GetProcAddress(mod, "XInputGetState"));
+        if (sym) {
+          fn = sym;
+          break;
+        }
+        FreeLibrary(mod);
+      }
+    }
+    initialized.store(true, std::memory_order_release);
+  }
+  return fn;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -1031,6 +1150,7 @@ HE_API void he_core_unload(void) {
   g_host.rewind_ring.clear();
   g_host.audio_fifo.clear();
   g_host.rom_buffer.clear();
+  clear_keyboard_state_locked();
 }
 
 HE_API int32_t he_core_is_loaded(void) {
@@ -1050,6 +1170,7 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
   }
   g_host.audio_engine.stop();
   g_host.audio_staging.clear();
+  clear_keyboard_state_locked();
   if (g_host.game_loaded) {
     g_host.retro_unload_game();
     g_host.game_loaded = false;
@@ -1127,6 +1248,7 @@ HE_API void he_game_unload(void) {
   std::lock_guard<std::mutex> lock(g_host.mtx);
   g_host.audio_engine.stop();
   g_host.audio_staging.clear();
+  clear_keyboard_state_locked();
   if (g_host.game_loaded && g_host.retro_unload_game) {
     g_host.retro_unload_game();
     g_host.game_loaded = false;
@@ -1140,6 +1262,7 @@ HE_API void he_game_reset(void) {
   if (g_host.game_loaded && g_host.retro_reset) {
     g_host.audio_engine.clearBuffer();
     g_host.audio_staging.clear();
+    clear_keyboard_state_locked();
     g_host.retro_reset();
   }
 }
@@ -1148,12 +1271,14 @@ HE_API void he_run_frame(void) {
   std::lock_guard<std::mutex> lock(g_host.mtx);
   if (!g_host.game_loaded || !g_host.retro_run) return;
   g_host.audio_staging.clear();
+  flush_keyboard_before_run_locked();
   if (g_host.has_frame_time_cb && g_host.frame_time_cb.callback) {
     const retro_usec_t dt =
         g_host.frame_time_cb.reference > 0 ? g_host.frame_time_cb.reference : 16667;
     g_host.frame_time_cb.callback(dt);
   }
   g_host.retro_run();
+  tick_keyboard_after_run_locked();
   if (!g_host.audio_staging.empty()) {
     g_host.audio_engine.pushFrames(g_host.audio_staging.data(), g_host.audio_staging.size() / 2);
     g_host.audio_staging.clear();
@@ -1237,10 +1362,19 @@ HE_API void he_input_set_pointer(int16_t x, int16_t y, int32_t pressed) {
 HE_API void he_input_send_key(int32_t down, uint32_t retro_keycode,
                               uint32_t character) {
   std::lock_guard<std::mutex> lock(g_host.mtx);
-  g_host.key_down[retro_keycode] = (down != 0);
-  if (g_host.keyboard_cb) {
-    g_host.keyboard_cb(down != 0, retro_keycode, character, 0);
+  const bool pressed = (down != 0);
+  // Colon (58) is not mapped in DOSBox-Pure's US scancode table; synthesize Shift + ';'(59).
+  if (retro_keycode == 58) {
+    if (pressed) {
+      enqueue_single_key_locked(true, 304, 0);
+      enqueue_single_key_locked(true, 59, 58);
+    } else {
+      enqueue_single_key_locked(false, 59, 0);
+      enqueue_single_key_locked(false, 304, 0);
+    }
+    return;
   }
+  enqueue_single_key_locked(pressed, retro_keycode, character);
 }
 
 HE_API void he_input_set_mouse(int16_t dx, int16_t dy, int32_t left,
@@ -1251,6 +1385,38 @@ HE_API void he_input_set_mouse(int16_t dx, int16_t dy, int32_t left,
   if (left >= 0) g_host.mouse_left = left;
   if (right >= 0) g_host.mouse_right = right;
   if (middle >= 0) g_host.mouse_middle = middle;
+}
+
+HE_API uint32_t he_xinput_poll_mask(int32_t port) {
+#ifdef _WIN32
+  if (port < 0 || port >= 4) return 0;
+  FnXInputGetState get_state = resolve_xinput_get_state();
+  if (!get_state) return 0;
+  HeXInputState st{};
+  if (get_state(static_cast<DWORD>(port), &st) != ERROR_SUCCESS) return 0;
+  const WORD b = st.Gamepad.wButtons;
+  uint32_t mask = 0;
+  if ((b & 0x0001) || st.Gamepad.sThumbLY > 10000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_UP);
+  if ((b & 0x0002) || st.Gamepad.sThumbLY < -10000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
+  if ((b & 0x0004) || st.Gamepad.sThumbLX < -10000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
+  if ((b & 0x0008) || st.Gamepad.sThumbLX > 10000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+  if (b & 0x0010) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_START);
+  if (b & 0x0020) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_SELECT);
+  if (b & 0x0040) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L3);
+  if (b & 0x0080) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R3);
+  if (b & 0x0100) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L);
+  if (b & 0x0200) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R);
+  if (b & 0x1000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_A);
+  if (b & 0x2000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_B);
+  if (b & 0x4000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_X);
+  if (b & 0x8000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_Y);
+  if (st.Gamepad.bLeftTrigger > 30) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L2);
+  if (st.Gamepad.bRightTrigger > 30) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R2);
+  return mask;
+#else
+  (void)port;
+  return 0;
+#endif
 }
 
 HE_API int32_t he_state_save_to_file(const char *state_path) {

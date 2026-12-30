@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import '../models/console_system.dart';
 import '../models/emulator_models.dart';
 import '../services/app_controller.dart';
 import '../services/core_download_service.dart';
+import '../services/gamepad_input_service.dart';
 import '../services/lan_transfer_service.dart';
 import '../services/libretro_ffi_service.dart';
 
@@ -30,6 +32,7 @@ class ControlMappingScreen extends StatefulWidget {
 
 class _ControlMappingScreenState extends State<ControlMappingScreen> {
   final FocusNode _captureFocus = FocusNode();
+  StreamSubscription<GamepadButtonEvent>? _gamepadSub;
   late ControlMappingProfile _profile;
   String? _listeningActionKey;
 
@@ -41,10 +44,20 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
     _profile = _isPerGame
         ? widget.controller.getGameControlProfileOrDefault(widget.game!.romHash).copy()
         : widget.controller.globalControlProfile.copy();
+    unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
+    _gamepadSub = GamepadInputService.instance.events.listen((ev) {
+      if (!mounted || !ev.down || _listeningActionKey == null) return;
+      setState(() {
+        _profile.actionToGamepadButton[_listeningActionKey!] = ev.button;
+        _listeningActionKey = null;
+      });
+    });
   }
 
   @override
   void dispose() {
+    _gamepadSub?.cancel();
+    unawaited(GamepadInputService.instance.releaseCapture());
     _captureFocus.dispose();
     super.dispose();
   }
@@ -69,17 +82,144 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
     }
   }
 
+  List<MacroCombo> _collectAvailableMacros() {
+    final seen = <String>{};
+    final result = <MacroCombo>[];
+    for (final cfg in widget.controller.padConfigs.values) {
+      for (final m in cfg.macros) {
+        final sig = '${m.name}|${m.buttonIds.join(",")}';
+        if (seen.add(sig)) {
+          result.add(m);
+        }
+      }
+    }
+    return result;
+  }
+
+  Future<void> _openCustomMacroForButtonDialog(
+    BuildContext sheetCtx,
+    String actionKey,
+    String actionLabel,
+  ) async {
+    final existingTarget = _profile.targetForAction(actionKey);
+    final nameCtrl = TextEditingController(
+      text: existingTarget.type == ButtonOutputTargetType.macro &&
+              existingTarget.macroName.isNotEmpty
+          ? existingTarget.macroName
+          : '波動拳 (↓→A)',
+    );
+    final selected = existingTarget.type == ButtonOutputTargetType.macro &&
+            existingTarget.macroButtonIds.isNotEmpty
+        ? List<int>.from(existingTarget.macroButtonIds)
+        : <int>[RetroButton.down, RetroButton.right, RetroButton.a];
+    var intervalMs = existingTarget.type == ButtonOutputTargetType.macro
+        ? existingTarget.macroIntervalMs.clamp(30, 200)
+        : 60;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (dlgCtx, setDlgState) => AlertDialog(
+          title: Text('綁定一鍵大招至「$actionLabel」'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: '招式名稱（例如：波動拳、昇龍拳）'),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '組合鍵順序：${selected.isEmpty ? "（尚未選取）" : selected.map((b) => RetroButton.labels[b] ?? "$b").join(" → ")}',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: RetroButton.labels.entries.map((e) {
+                    return ActionChip(
+                      label: Text(e.value),
+                      onPressed: () => setDlgState(() => selected.add(e.key)),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    TextButton.icon(
+                      onPressed: selected.isEmpty
+                          ? null
+                          : () => setDlgState(() => selected.removeLast()),
+                      icon: const Icon(Icons.backspace_outlined, size: 16),
+                      label: const Text('退回一步'),
+                    ),
+                    TextButton.icon(
+                      onPressed: selected.isEmpty
+                          ? null
+                          : () => setDlgState(() => selected.clear()),
+                      icon: const Icon(Icons.clear_all, size: 16),
+                      label: const Text('清空'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text('按鍵間隔：$intervalMs ms'),
+                Slider(
+                  value: intervalMs.toDouble(),
+                  min: 30,
+                  max: 200,
+                  divisions: 17,
+                  onChanged: (v) => setDlgState(() => intervalMs = v.round()),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: Text(widget.controller.strings.t('cancel')),
+            ),
+            FilledButton(
+              onPressed: selected.isEmpty
+                  ? null
+                  : () {
+                      setState(() {
+                        _profile.outputTargets[actionKey] = GamepadOutputTarget.macro(
+                          macroName: nameCtrl.text.trim().isEmpty
+                              ? '自訂大招'
+                              : nameCtrl.text.trim(),
+                          macroButtonIds: List<int>.from(selected),
+                          macroIntervalMs: intervalMs,
+                        );
+                      });
+                      Navigator.pop(dlgCtx, true);
+                    },
+              child: Text(widget.controller.strings.t('save')),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && sheetCtx.mounted) {
+      Navigator.pop(sheetCtx);
+    }
+  }
+
   Future<void> _pickOutputTarget(String actionKey, String actionLabel) async {
     final current = _profile.targetForAction(actionKey);
+    final savedMacros = _collectAvailableMacros();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
         child: DraggableScrollableSheet(
-          initialChildSize: 0.72,
+          initialChildSize: 0.78,
           minChildSize: 0.45,
-          maxChildSize: 0.9,
+          maxChildSize: 0.92,
           expand: false,
           builder: (_, scrollCtrl) => ListView(
             controller: scrollCtrl,
@@ -93,7 +233,7 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                '可維持預設手把按鍵，或將此手把按鍵對映成 DOS／電腦遊戲用的「虛擬鍵盤按鍵」或「虛擬滑鼠動作」。',
+                '可維持預設手把按鍵，或將此按鍵對映成「一鍵大招組合鍵（例如 R1 出招）」、「DOS／電腦虛擬鍵盤（例如 Y＝鍵盤 Y、X＝ESC）」或「虛擬滑鼠動作」。',
                 style: TextStyle(fontSize: 12.5),
               ),
               const SizedBox(height: 12),
@@ -111,6 +251,73 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                 ),
               ),
               const SizedBox(height: 12),
+              Text(
+                '對映至一鍵大招（單鍵觸發組合鍵）',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+              ),
+              const SizedBox(height: 6),
+              FilledButton.tonalIcon(
+                onPressed: () => _openCustomMacroForButtonDialog(ctx, actionKey, actionLabel),
+                icon: const Icon(Icons.flash_on_rounded),
+                label: const Text('自訂一鍵大招並綁定至此按鍵'),
+              ),
+              if (savedMacros.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: savedMacros.map((m) {
+                    final sel = current.type == ButtonOutputTargetType.macro &&
+                        current.macroName == m.name;
+                    final seq = m.buttonIds.map((b) => RetroButton.labels[b] ?? '$b').join('→');
+                    return ChoiceChip(
+                      avatar: const Icon(Icons.flash_on_rounded, size: 16),
+                      label: Text('${m.name} ($seq)'),
+                      selected: sel,
+                      onSelected: (_) {
+                        setState(() {
+                          _profile.outputTargets[actionKey] = GamepadOutputTarget.macro(
+                            macroName: m.name,
+                            macroButtonIds: List<int>.from(m.buttonIds),
+                            macroIntervalMs: m.intervalMs,
+                          );
+                        });
+                        Navigator.pop(ctx);
+                      },
+                    );
+                  }).toList(),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Text(
+                '對映至虛擬鍵盤按鍵（DOS / 電腦遊戲適用，如 Y、ESC、ENTER）',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: RetroKey.quickPickKeys.map((k) {
+                  final sel = current.type == ButtonOutputTargetType.keyboard &&
+                      current.retroKeyCode == k.$2;
+                  return ChoiceChip(
+                    label: Text(k.$1),
+                    selected: sel,
+                    onSelected: (_) {
+                      setState(() {
+                        _profile.outputTargets[actionKey] =
+                            GamepadOutputTarget.keyboard(k.$2);
+                      });
+                      Navigator.pop(ctx);
+                    },
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 16),
               Text(
                 '對映至虛擬滑鼠動作',
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
@@ -132,33 +339,6 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                       setState(() {
                         _profile.outputTargets[actionKey] =
                             GamepadOutputTarget.mouse(m.$1);
-                      });
-                      Navigator.pop(ctx);
-                    },
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                '對映至虛擬鍵盤按鍵（DOS / 電腦遊戲適用）',
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: RetroKey.quickPickKeys.map((k) {
-                  final sel = current.type == ButtonOutputTargetType.keyboard &&
-                      current.retroKeyCode == k.$2;
-                  return ChoiceChip(
-                    label: Text(k.$1),
-                    selected: sel,
-                    onSelected: (_) {
-                      setState(() {
-                        _profile.outputTargets[actionKey] =
-                            GamepadOutputTarget.keyboard(k.$2);
                       });
                       Navigator.pop(ctx);
                     },
@@ -210,8 +390,13 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
         autofocus: true,
         onKeyEvent: (event) {
           if (_listeningActionKey != null && event is KeyDownEvent) {
+            final padBtn = GamepadInputService.buttonFromFlutterKey(event.logicalKey);
             setState(() {
-              _profile.actionToKeyId[_listeningActionKey!] = event.logicalKey.keyId;
+              if (padBtn != null) {
+                _profile.actionToGamepadButton[_listeningActionKey!] = padBtn;
+              } else {
+                _profile.actionToKeyId[_listeningActionKey!] = event.logicalKey.keyId;
+              }
               _listeningActionKey = null;
             });
           }
@@ -252,8 +437,8 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                         ),
                     ] else
                       const Text(
-                        '此處設定套用於全部遊戲（單一遊戲可個別覆寫）。\n'
-                        '每個按鍵皆可設定：① 實體鍵盤／手把綁定、② 對映至虛擬鍵盤或虛擬滑鼠、③ 單發／連發模式。',
+                        '此處設定套用於全部遊戲（單一遊戲可個別覆寫）。已預先支援 Logitech F310／Xbox／藍牙手把即插即用。\n'
+                        '每個按鍵皆可設定：① 實體手把／鍵盤綁定、② 對映至鍵盤按鍵（如 Y／ESC）、滑鼠或一鍵大招（如 R1）、③ 單發／連發模式。',
                       ),
                     const Divider(height: 20),
                     Row(
@@ -288,7 +473,7 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
-                          '正在等待輸入：請按下鍵盤或實體手把按鍵以綁定「${ControlMappingProfile.actionDefs.firstWhere((e) => e.$1 == _listeningActionKey).$2}」...',
+                          '正在等待輸入：請按下實體手把按鍵或鍵盤按鍵以綁定「${ControlMappingProfile.actionDefs.firstWhere((e) => e.$1 == _listeningActionKey).$2}」...',
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                       ),
@@ -307,6 +492,7 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
               final actionLabel = def.$2;
               final isGamepadAction = def.$3 != null;
               final keyId = _profile.actionToKeyId[actionKey];
+              final padBtn = _profile.actionToGamepadButton[actionKey];
               final isListening = _listeningActionKey == actionKey;
               final target = _profile.targetForAction(actionKey);
               final isTurbo = _profile.isTurbo(actionKey);
@@ -320,12 +506,25 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                       Row(
                         children: [
                           Expanded(
-                            child: Text(
-                              actionLabel,
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: enabled ? null : Colors.grey,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  actionLabel,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: enabled ? null : Colors.grey,
+                                  ),
+                                ),
+                                if (padBtn != null && padBtn.isNotEmpty)
+                                  Text(
+                                    '實體手把：${GamepadInputService.displayLabelForButton(padBtn)} · 鍵盤：${ControlMappingProfile.keyLabelForId(keyId)}',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
                           FilledButton.tonal(
@@ -338,7 +537,9 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                             child: Text(
                               isListening
                                   ? '請按鍵...'
-                                  : ControlMappingProfile.keyLabelForId(keyId),
+                                  : (padBtn != null && padBtn.isNotEmpty
+                                      ? GamepadInputService.displayLabelForButton(padBtn)
+                                      : ControlMappingProfile.keyLabelForId(keyId)),
                             ),
                           ),
                         ],
@@ -350,7 +551,7 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                           runSpacing: 6,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            // Single vs Turbo pill (Requirement #4)
+                            // Single vs Turbo pill
                             ChoiceChip(
                               label: const Text('單發'),
                               selected: !isTurbo,
@@ -365,14 +566,16 @@ class _ControlMappingScreenState extends State<ControlMappingScreen> {
                                   ? (_) => setState(() => _profile.turboActions.add(actionKey))
                                   : null,
                             ),
-                            // Gamepad -> Virtual Keyboard / Virtual Mouse target (Requirement #3)
+                            // Gamepad -> Virtual Keyboard / Mouse / One-Tap Macro target
                             ActionChip(
                               avatar: Icon(
-                                target.type == ButtonOutputTargetType.mouse
-                                    ? Icons.mouse_rounded
-                                    : target.type == ButtonOutputTargetType.keyboard
-                                        ? Icons.keyboard_rounded
-                                        : Icons.gamepad_rounded,
+                                target.type == ButtonOutputTargetType.macro
+                                    ? Icons.flash_on_rounded
+                                    : target.type == ButtonOutputTargetType.mouse
+                                        ? Icons.mouse_rounded
+                                        : target.type == ButtonOutputTargetType.keyboard
+                                            ? Icons.keyboard_rounded
+                                            : Icons.gamepad_rounded,
                                 size: 16,
                               ),
                               label: Text('對映：${target.displayLabel}'),
@@ -436,6 +639,21 @@ class _VirtualPadEditorScreenState extends State<VirtualPadEditorScreen> {
   void _addMacroDialog() {
     final nameCtrl = TextEditingController(text: '波動拳 (↓→A)');
     final selected = <int>[RetroButton.down, RetroButton.right, RetroButton.a];
+    String? bindActionKey = 'r'; // Default suggestion: R1
+
+    const bindableGamepadButtons = <(String?, String)>[
+      (null, '不綁定實體手把按鍵（僅虛擬按鍵）'),
+      ('r', '實體手把 R1（右肩鍵）'),
+      ('l', '實體手把 L1（左肩鍵）'),
+      ('r2', '實體手把 R2（右扳機）'),
+      ('l2', '實體手把 L2（左扳機）'),
+      ('x', '實體手把 X'),
+      ('y', '實體手把 Y'),
+      ('a', '實體手把 A'),
+      ('b', '實體手把 B'),
+      ('select', '實體手把 SELECT'),
+      ('start', '實體手把 START'),
+    ];
 
     showDialog<void>(
       context: context,
@@ -472,6 +690,27 @@ class _VirtualPadEditorScreenState extends State<VirtualPadEditorScreen> {
                   icon: const Icon(Icons.clear_all, size: 18),
                   label: const Text('清空順序'),
                 ),
+                const Divider(height: 16),
+                const Text(
+                  '同時綁定至實體手把按鍵（例如 R1）：',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                DropdownButtonFormField<String?>(
+                  initialValue: bindActionKey,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: bindableGamepadButtons
+                      .map((item) => DropdownMenuItem<String?>(
+                            value: item.$1,
+                            child: Text(item.$2, overflow: TextOverflow.ellipsis),
+                          ))
+                      .toList(),
+                  onChanged: (v) => setDialogState(() => bindActionKey = v),
+                ),
               ],
             ),
           ),
@@ -481,17 +720,27 @@ class _VirtualPadEditorScreenState extends State<VirtualPadEditorScreen> {
               child: Text(widget.controller.strings.t('cancel')),
             ),
             FilledButton(
-              onPressed: () {
+              onPressed: () async {
                 if (nameCtrl.text.trim().isNotEmpty && selected.isNotEmpty) {
+                  final macroName = nameCtrl.text.trim();
+                  final buttons = List<int>.from(selected);
                   setState(() {
                     _cfg.macros.add(MacroCombo(
                       id: 'm_${DateTime.now().millisecondsSinceEpoch}',
-                      name: nameCtrl.text.trim(),
-                      buttonIds: List<int>.from(selected),
+                      name: macroName,
+                      buttonIds: buttons,
                     ));
                   });
+                  if (bindActionKey != null) {
+                    final globalProfile = widget.controller.globalControlProfile.copy();
+                    globalProfile.outputTargets[bindActionKey!] = GamepadOutputTarget.macro(
+                      macroName: macroName,
+                      macroButtonIds: buttons,
+                    );
+                    await widget.controller.saveGlobalControlProfile(globalProfile);
+                  }
                 }
-                Navigator.pop(ctx);
+                if (ctx.mounted) Navigator.pop(ctx);
               },
               child: Text(widget.controller.strings.t('save')),
             ),
@@ -743,11 +992,38 @@ class GamepadDiagnosticScreen extends StatefulWidget {
 
 class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
   final FocusNode _focusNode = FocusNode();
+  StreamSubscription<GamepadButtonEvent>? _gamepadSub;
+  final Set<String> _pressedGamepadButtons = {};
   final Set<String> _pressedKeys = {};
   final List<String> _eventLog = [];
+  String _lastDeviceName = '';
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
+    _gamepadSub = GamepadInputService.instance.events.listen((ev) {
+      if (!mounted) return;
+      setState(() {
+        _lastDeviceName = ev.deviceName;
+        if (ev.down) {
+          _pressedGamepadButtons.add(ev.button);
+          _eventLog.insert(
+            0,
+            'GAMEPAD DOWN: ${GamepadInputService.displayLabelForButton(ev.button)} (${ev.label})',
+          );
+          if (_eventLog.length > 24) _eventLog.removeLast();
+        } else {
+          _pressedGamepadButtons.remove(ev.button);
+        }
+      });
+    });
+  }
 
   @override
   void dispose() {
+    _gamepadSub?.cancel();
+    unawaited(GamepadInputService.instance.releaseCapture());
     _focusNode.dispose();
     super.dispose();
   }
@@ -778,16 +1054,29 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
         focusNode: _focusNode,
         autofocus: true,
         onKeyEvent: (event) {
+          final padBtn = GamepadInputService.buttonFromFlutterKey(event.logicalKey);
           final label = event.logicalKey.keyLabel.isNotEmpty
               ? event.logicalKey.keyLabel
               : event.logicalKey.debugName ?? 'Key';
           setState(() {
             if (event is KeyDownEvent) {
-              _pressedKeys.add(label);
-              _eventLog.insert(0, 'DOWN: $label (${event.physicalKey.debugName})');
-              if (_eventLog.length > 20) _eventLog.removeLast();
+              if (padBtn != null) {
+                _pressedGamepadButtons.add(padBtn);
+                _eventLog.insert(
+                  0,
+                  'GAMEPAD DOWN: ${GamepadInputService.displayLabelForButton(padBtn)} ($label)',
+                );
+              } else {
+                _pressedKeys.add(label);
+                _eventLog.insert(0, 'KEY DOWN: $label (${event.physicalKey.debugName})');
+              }
+              if (_eventLog.length > 24) _eventLog.removeLast();
             } else if (event is KeyUpEvent) {
-              _pressedKeys.remove(label);
+              if (padBtn != null) {
+                _pressedGamepadButtons.remove(padBtn);
+              } else {
+                _pressedKeys.remove(label);
+              }
             }
           });
         },
@@ -801,6 +1090,17 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(s.t('gamepad_diag_hint')),
+                    if (_lastDeviceName.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        '已偵測裝置：$_lastDeviceName',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 10),
                     FilledButton.tonalIcon(
                       onPressed: () {
@@ -825,7 +1125,41 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('即時按鍵訊號監測', style: Theme.of(context).textTheme.titleMedium),
+                    Text(
+                      '實體手把按鍵即時監測（Logitech F310 / Xbox / 藍牙手把）',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: GamepadInputService.standardButtons.take(14).map((item) {
+                        final isDown = _pressedGamepadButtons.contains(item.$1);
+                        return Chip(
+                          avatar: Icon(
+                            isDown ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+                            size: 16,
+                            color: isDown ? Theme.of(context).colorScheme.primary : null,
+                          ),
+                          label: Text(item.$2),
+                          backgroundColor: isDown
+                              ? Theme.of(context).colorScheme.primaryContainer
+                              : null,
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('鍵盤按鍵即時監測', style: Theme.of(context).textTheme.titleMedium),
                     const SizedBox(height: 12),
                     Wrap(
                       spacing: 8,
@@ -863,7 +1197,7 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
                     Text('最近輸入事件紀錄', style: Theme.of(context).textTheme.titleMedium),
                     const SizedBox(height: 8),
                     if (_eventLog.isEmpty)
-                      const Text('請按下實體藍牙／USB 手把或 Windows 鍵盤任一按鍵...')
+                      const Text('請按下實體藍牙／USB 手把（如 Logitech F310）或鍵盤任一按鍵...')
                     else
                       ..._eventLog.map((e) => Padding(
                             padding: const EdgeInsets.symmetric(vertical: 2),
@@ -2268,7 +2602,7 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
                       Text(
                         kGooglePlayBuild
                             ? 'Google Play 合規上架版 · 內建開源核心（已就緒 $installedCount 個）'
-                            : '方案 B 非商業個人免費版 · 實測通過核心（共 $totalUnique 個 · 已就緒 $installedCount 個）',
+                            : '非商業個人免費版 · 實測通過核心（共 $totalUnique 個 · 已就緒 $installedCount 個）',
                         style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                       ),
                       const SizedBox(height: 6),

@@ -1691,7 +1691,7 @@ class _HomeShellState extends State<HomeShell> {
                 subtitle: Text(
                   kGooglePlayBuild
                       ? '檢視內建 16 KB 對齊合規核心與管理 BIOS'
-                      : '方案 B 非商業免費版：內建 25 核心＋RetroArch 實測通過核心與授權標示',
+                      : '非商業個人免費版：內建 25 核心＋RetroArch 實測通過核心與授權標示',
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => Navigator.push(
@@ -1774,8 +1774,8 @@ class _HomeShellState extends State<HomeShell> {
                 onTap: () => showLicensePage(
                   context: context,
                   applicationName: s.t('app_name'),
-                  applicationVersion: kGooglePlayBuild ? '2.4.4 (Google Play)' : '2.4.4',
-                  applicationLegalese: '方案 B 永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
+                  applicationVersion: kGooglePlayBuild ? '2.4.5 (Google Play)' : '2.4.5',
+                  applicationLegalese: '永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
                 ),
               ),
               const Divider(height: 1),

@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/console_system.dart';
 import '../models/emulator_models.dart';
 import '../services/app_controller.dart';
+import '../services/gamepad_input_service.dart';
 import '../services/libretro_ffi_service.dart';
 import '../services/netplay_service.dart';
 import '../widgets/virtual_keyboard_overlay.dart';
@@ -35,6 +36,7 @@ class GamePlayScreen extends StatefulWidget {
 
 class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObserver {
   final FocusNode _keyboardFocus = FocusNode();
+  StreamSubscription<GamepadButtonEvent>? _gamepadSub;
   Timer? _frameTimer;
   Timer? _turboTimer;
   Timer? _sramAutoSaveTimer;
@@ -101,6 +103,11 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     }
     widget.controller.netplayService.onReceiveStateSync = _applyNetplayStateSync;
     widget.controller.applySystemOrientation();
+    unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
+    _gamepadSub = GamepadInputService.instance.events.listen((ev) {
+      if (!mounted || _isPaused) return;
+      _handleGamepadButton(ev.button, ev.down);
+    });
     _bootEngine();
   }
 
@@ -431,6 +438,13 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
       return;
     }
 
+    if (target.type == ButtonOutputTargetType.macro) {
+      if (pressed && target.macroButtonIds.isNotEmpty) {
+        unawaited(_triggerRawButtonSequence(target.macroButtonIds, target.macroIntervalMs));
+      }
+      return;
+    }
+
     // Default joypad output
     if (pressed) {
       _joypadMask |= (1 << bit);
@@ -439,13 +453,20 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     }
   }
 
-  Future<void> _triggerMacro(MacroCombo macro) async {
-    for (final btn in macro.buttonIds) {
+  Future<void> _triggerRawButtonSequence(List<int> buttonIds, int intervalMs) async {
+    final stepDelay = intervalMs.clamp(25, 300);
+    for (final btn in buttonIds) {
       if (!mounted) return;
-      _setButton(btn, true);
-      await Future<void>.delayed(Duration(milliseconds: macro.intervalMs));
-      _setButton(btn, false);
+      _joypadMask |= (1 << btn);
+      await Future<void>.delayed(Duration(milliseconds: stepDelay));
+      if (!mounted) return;
+      _joypadMask &= ~(1 << btn);
+      await Future<void>.delayed(const Duration(milliseconds: 16));
     }
+  }
+
+  Future<void> _triggerMacro(MacroCombo macro) async {
+    await _triggerRawButtonSequence(macro.buttonIds, macro.intervalMs);
   }
 
   Uint8List? _writeSramAtomicallySync() {
@@ -1161,17 +1182,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     );
   }
 
-  /// Resolves physical keyboard & Bluetooth/USB gamepad input using the game's
-  /// per-game override profile if enabled, otherwise the shared global profile.
-  void _handleHardwareKey(KeyEvent event) {
-    final isDown = event is KeyDownEvent;
-    final isUp = event is KeyUpEvent;
-    if (!isDown && !isUp) return;
-
-    final profile = widget.controller.resolveControlProfile(widget.game.romHash);
-    final action = profile.matchActionForKeyId(event.logicalKey.keyId);
-    if (action == null) return;
-
+  void _dispatchMappedAction(String action, bool isDown) {
     switch (action) {
       case 'menu':
         if (isDown) _openQuickMenu();
@@ -1193,9 +1204,36 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     }
   }
 
+  void _handleGamepadButton(String button, bool isDown) {
+    final profile = widget.controller.resolveControlProfile(widget.game.romHash);
+    final action = profile.matchActionForGamepadButton(button) ?? button;
+    _dispatchMappedAction(action, isDown);
+  }
+
+  /// Resolves physical keyboard & Bluetooth/USB gamepad input using the game's
+  /// per-game override profile if enabled, otherwise the shared global profile.
+  void _handleHardwareKey(KeyEvent event) {
+    final isDown = event is KeyDownEvent;
+    final isUp = event is KeyUpEvent;
+    if (!isDown && !isUp) return;
+
+    final padBtn = GamepadInputService.buttonFromFlutterKey(event.logicalKey);
+    if (padBtn != null) {
+      _handleGamepadButton(padBtn, isDown);
+      return;
+    }
+
+    final profile = widget.controller.resolveControlProfile(widget.game.romHash);
+    final action = profile.matchActionForKeyId(event.logicalKey.keyId);
+    if (action == null) return;
+    _dispatchMappedAction(action, isDown);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _gamepadSub?.cancel();
+    unawaited(GamepadInputService.instance.releaseCapture());
     widget.controller.netplayService.onReceiveStateSync = null;
     _frameTimer?.cancel();
     _turboTimer?.cancel();
@@ -1376,26 +1414,6 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
                   () => setState(() => _showMouseCursor = !_showMouseCursor),
                 ),
                 const SizedBox(width: 6),
-                GestureDetector(
-                  onTapDown: (_) => setState(() => _isRewinding = true),
-                  onTapUp: (_) => setState(() => _isRewinding = false),
-                  onTapCancel: () => setState(() => _isRewinding = false),
-                  child: _quickStripChip(Icons.fast_rewind_rounded, '倒帶', Colors.amberAccent),
-                ),
-                const SizedBox(width: 6),
-                _quickStripBtn(
-                  Icons.fast_forward_rounded,
-                  '${_speedMultiplier}x',
-                  Colors.cyanAccent,
-                  () => setState(() {
-                    _speedMultiplier = _speedMultiplier == 1
-                        ? 2
-                        : _speedMultiplier == 2
-                            ? 4
-                            : 1;
-                  }),
-                ),
-                const SizedBox(width: 6),
                 _quickStripBtn(
                   _isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
                   _isMuted ? '靜音' : '聲音',
@@ -1425,7 +1443,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     );
   }
 
-  /// Landscape fullscreen layout (手機橫放即橫屏：全寬畫面＋頂部鼠標／鍵盤／暫存／讀取／倒帶／選單＋半透明按鍵或底部虛擬鍵盤)
+  /// Landscape fullscreen layout (手機橫放即橫屏：全寬畫面＋頂部鼠標／鍵盤／暫存／讀取／選單＋半透明按鍵或底部虛擬鍵盤)
   Widget _buildLandscapeFullscreenLayout(VirtualPadConfig cfg) {
     final s = widget.controller.strings;
     return Stack(
@@ -1472,13 +1490,6 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
                 _quickStripBtn(Icons.save_rounded, s.t('quick_save_short'), Colors.lightBlueAccent, _quickSave),
                 const SizedBox(width: 6),
                 _quickStripBtn(Icons.restore_rounded, s.t('quick_load_short'), Colors.greenAccent, _quickLoad),
-                const SizedBox(width: 6),
-                GestureDetector(
-                  onTapDown: (_) => setState(() => _isRewinding = true),
-                  onTapUp: (_) => setState(() => _isRewinding = false),
-                  onTapCancel: () => setState(() => _isRewinding = false),
-                  child: _quickStripChip(Icons.fast_rewind_rounded, '倒帶', Colors.amberAccent),
-                ),
                 const SizedBox(width: 6),
                 IconButton.filled(
                   tooltip: s.t('menu_title'),

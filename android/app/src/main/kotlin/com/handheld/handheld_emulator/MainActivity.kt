@@ -11,10 +11,14 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.zip.ZipFile
@@ -22,9 +26,13 @@ import java.util.zip.ZipFile
 class MainActivity : FlutterActivity() {
     companion object {
         private const val PC_BRIDGE_CHANNEL = "com.handheld.handheld_emulator/pc_bridge"
+        private const val GAMEPAD_EVENTS_CHANNEL = "com.handheld.handheld_emulator/gamepad_events"
     }
 
     private var currentOrientationMode: String = "autoSensor"
+    private var gamepadEventSink: EventChannel.EventSink? = null
+    private var gamepadCaptureEnabled: Boolean = false
+    private val axisButtonStates = mutableMapOf<String, Boolean>()
 
     override fun onResume() {
         super.onResume()
@@ -42,13 +50,149 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun mapKeyCodeToGamepadButton(keyCode: Int, isGamepadSource: Boolean): String? {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_1 -> "a"
+            KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_2 -> "b"
+            KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_3 -> "x"
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_4 -> "y"
+            KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_5 -> "l"
+            KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_6 -> "r"
+            KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.KEYCODE_BUTTON_7 -> "l2"
+            KeyEvent.KEYCODE_BUTTON_R2, KeyEvent.KEYCODE_BUTTON_8 -> "r2"
+            KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_9 -> "select"
+            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_10 -> "start"
+            KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_11 -> "l3"
+            KeyEvent.KEYCODE_BUTTON_THUMBR, KeyEvent.KEYCODE_BUTTON_12 -> "r3"
+            KeyEvent.KEYCODE_DPAD_UP -> if (isGamepadSource) "up" else null
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (isGamepadSource) "down" else null
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (isGamepadSource) "left" else null
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (isGamepadSource) "right" else null
+            else -> null
+        }
+    }
+
+    private fun emitGamepadEvent(
+        button: String,
+        down: Boolean,
+        keyCode: Int,
+        label: String,
+        deviceName: String
+    ) {
+        val sink = gamepadEventSink ?: return
+        runOnUiThread {
+            sink.success(
+                mapOf(
+                    "button" to button,
+                    "down" to down,
+                    "keyCode" to keyCode,
+                    "label" to label,
+                    "deviceName" to deviceName
+                )
+            )
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val src = event.source
+        val isGamepadSource = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        val mapped = mapKeyCodeToGamepadButton(event.keyCode, isGamepadSource)
+        if (mapped != null) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isUp = event.action == KeyEvent.ACTION_UP
+            if ((isDown && event.repeatCount == 0) || isUp) {
+                emitGamepadEvent(
+                    button = mapped,
+                    down = isDown,
+                    keyCode = event.keyCode,
+                    label = KeyEvent.keyCodeToString(event.keyCode),
+                    deviceName = event.device?.name ?: "Gamepad"
+                )
+            }
+            if (gamepadCaptureEnabled) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val src = event.source
+        val isJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (isJoystick && event.action == MotionEvent.ACTION_MOVE) {
+            val devName = event.device?.name ?: "Gamepad"
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            val stickX = event.getAxisValue(MotionEvent.AXIS_X)
+            val stickY = event.getAxisValue(MotionEvent.AXIS_Y)
+            val lTrig = maxOf(
+                event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                event.getAxisValue(MotionEvent.AXIS_BRAKE)
+            )
+            val rTrig = maxOf(
+                event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                event.getAxisValue(MotionEvent.AXIS_GAS)
+            )
+
+            val updates = mapOf(
+                "left" to (hatX < -0.5f || stickX < -0.45f),
+                "right" to (hatX > 0.5f || stickX > 0.45f),
+                "up" to (hatY < -0.5f || stickY < -0.45f),
+                "down" to (hatY > 0.5f || stickY > 0.45f),
+                "l2" to (lTrig > 0.35f),
+                "r2" to (rTrig > 0.35f)
+            )
+            var changed = false
+            for ((btn, pressed) in updates) {
+                val prev = axisButtonStates[btn] ?: false
+                if (prev != pressed) {
+                    axisButtonStates[btn] = pressed
+                    changed = true
+                    emitGamepadEvent(
+                        button = btn,
+                        down = pressed,
+                        keyCode = -1,
+                        label = "AXIS_${btn.uppercase()}",
+                        deviceName = devName
+                    )
+                }
+            }
+            if (gamepadCaptureEnabled && changed) {
+                return true
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         applyNativeOrientation(currentOrientationMode)
 
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, GAMEPAD_EVENTS_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    gamepadEventSink = events
+                    axisButtonStates.clear()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    gamepadEventSink = null
+                    axisButtonStates.clear()
+                }
+            })
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PC_BRIDGE_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "setGamepadCapture" -> {
+                        gamepadCaptureEnabled = call.argument<Boolean>("enabled") ?: false
+                        if (!gamepadCaptureEnabled) {
+                            axisButtonStates.clear()
+                        }
+                        result.success(true)
+                    }
                     "getBundledCores" -> {
                         result.success(discoverBundledCores())
                     }
