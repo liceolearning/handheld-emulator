@@ -1,13 +1,13 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Handheld Emulator v2.4.0 - Windows 11 x64 Launcher & Builder
+title Handheld Emulator v2.4.1 - Windows 11 x64 Launcher & Builder
 
 REM Optional Cloud-Built Portable EXE ZIP URL (auto-filled after GitHub Actions release)
-set "CLOUD_EXE_URL=https://github.com/liceolearning/handheld-emulator/releases/download/v2.4.0/handheld-emu-v2.4.0-win11-x64.zip"
+set "CLOUD_EXE_URL=https://github.com/liceolearning/handheld-emulator/releases/download/v2.4.1/handheld-emu-v2.4.1-win11-x64.zip"
 
 echo ============================================================
-echo   Handheld Emulator v2.4.0 - Windows 11 (x64)
+echo   Handheld Emulator v2.4.1 - Windows 11 (x64)
 echo   Beginner All-in-One Launcher / Cloud EXE Downloader / Builder
 echo   Working Folder: %CD%
 echo ============================================================
@@ -82,7 +82,7 @@ if errorlevel 1 (
   echo [INFO] No pre-built EXE found yet, and Flutter SDK is not installed on this PC.
   echo.
   echo For beginners ^(zero install^):
-  echo   1. Download the Cloud-Built ZIP ^(handheld-emu-v2.4.0-win11-x64.zip^) into
+  echo   1. Download the Cloud-Built ZIP ^(handheld-emu-v2.4.1-win11-x64.zip^) into
   echo      your Downloads folder or this folder.
   echo   2. Double-click build_win11.bat again - it will auto-extract and launch!
   echo.

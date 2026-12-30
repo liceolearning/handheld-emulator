@@ -342,6 +342,12 @@ class AppController extends ChangeNotifier {
 
   Future<void> applySystemOrientation() async {
     try {
+      if (Platform.isAndroid) {
+        // Use Android ActivityInfo.SCREEN_ORIENTATION_SENSOR directly so turning the phone
+        // sideways rotates to landscape even when system Portrait Lock is turned ON.
+        await pcTranslationService.setNativeAndroidOrientation(settings.orientationMode.id);
+        return;
+      }
       switch (settings.orientationMode) {
         case ScreenOrientationMode.autoSensor:
           await SystemChrome.setPreferredOrientations([

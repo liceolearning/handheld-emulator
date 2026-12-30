@@ -107,41 +107,87 @@ class LanTransferService {
     return '$os ($host)';
   }
 
+  static Future<bool> _isDirectoryWritable(Directory dir) async {
+    try {
+      await dir.create(recursive: true);
+      final probe = File(
+        p.join(dir.path, '.he_probe_${DateTime.now().microsecondsSinceEpoch}'),
+      );
+      await probe.writeAsBytes(const [1], flush: true);
+      if (await probe.exists()) await probe.delete();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<String?> start({
     required Directory romsDir,
     required Directory biosDir,
     required Directory coresDir,
     Directory? savesDir,
+    Directory? fallbackRomsDir,
     required void Function(String targetType, File savedFile) onFileReceived,
     int port = defaultHttpPort,
   }) async {
     if (_server != null) return serverUrl;
-    await romsDir.create(recursive: true);
-    await biosDir.create(recursive: true);
-    await coresDir.create(recursive: true);
-    final effectiveSavesDir = savesDir ?? Directory(p.join(romsDir.parent.path, 'saves'));
-    await effectiveSavesDir.create(recursive: true);
+
+    // On Android 11+, custom external storage paths may be blocked by Scoped Storage.
+    // Probe write permission first and seamlessly fall back to App's private romsDir.
+    var effectiveRomsDir = romsDir;
+    if (!await _isDirectoryWritable(romsDir)) {
+      if (fallbackRomsDir != null && await _isDirectoryWritable(fallbackRomsDir)) {
+        effectiveRomsDir = fallbackRomsDir;
+        _log('自訂遊戲資料夾受系統權限限制，Wi-Fi 接收自動改存至：${fallbackRomsDir.path}');
+      } else {
+        try {
+          await romsDir.create(recursive: true);
+        } catch (_) {}
+      }
+    }
+    try {
+      await biosDir.create(recursive: true);
+    } catch (_) {}
+    try {
+      await coresDir.create(recursive: true);
+    } catch (_) {}
+    final effectiveSavesDir = savesDir ?? Directory(p.join(effectiveRomsDir.parent.path, 'saves'));
+    try {
+      await effectiveSavesDir.create(recursive: true);
+    } catch (_) {}
 
     final ip = await _detectLocalIp();
     _activePort = port;
     _deviceLabel = _defaultDeviceLabel();
     _server = await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
     serverUrl = 'http://$ip:$port';
-    _log('雙向 Wi-Fi 傳檔伺服器已啟動：$serverUrl');
+    _log('雙向 Wi-Fi 傳檔伺服器已啟動：$serverUrl（存放路徑：${effectiveRomsDir.path}）');
     _startLanBeacon();
 
     Directory dirForType(String t) => switch (t) {
           'bios' => biosDir,
           'core' => coresDir,
           'save' => effectiveSavesDir,
-          _ => romsDir,
+          _ => effectiveRomsDir,
         };
 
     _server!.listen((HttpRequest req) async {
+      var requestConsumed = false;
+      Future<void> safeDrainRequest() async {
+        if (requestConsumed) return;
+        requestConsumed = true;
+        try {
+          await req.drain<void>();
+        } catch (_) {}
+      }
+
       try {
         req.response.headers.set('Access-Control-Allow-Origin', '*');
+        req.response.headers.set('Access-Control-Allow-Headers', '*');
+        req.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        req.response.headers.set('Cache-Control', 'no-store');
         if (req.method == 'OPTIONS') {
-          req.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+          await safeDrainRequest();
           req.response.statusCode = 204;
           await req.response.close();
           return;
@@ -161,6 +207,7 @@ class LanTransferService {
             'device': _deviceLabel,
             'platform': Platform.operatingSystem,
             'port': _activePort,
+            'romsDir': effectiveRomsDir.path,
           }));
           await req.response.close();
           return;
@@ -171,16 +218,30 @@ class LanTransferService {
           final root = dirForType(type);
           final items = <Map<String, dynamic>>[];
           if (await root.exists()) {
-            await for (final entity in root.list(recursive: true, followLinks: false)) {
-              if (entity is File) {
-                final rel = p.relative(entity.path, from: root.path).replaceAll('\\', '/');
-                final stat = await entity.stat();
-                items.add({
-                  'type': type,
-                  'rel': rel,
-                  'name': p.basename(entity.path),
-                  'size': stat.size,
-                });
+            final queue = <Directory>[root];
+            while (queue.isNotEmpty) {
+              final cur = queue.removeLast();
+              List<FileSystemEntity> entries;
+              try {
+                entries = await cur.list(followLinks: false).toList();
+              } catch (_) {
+                continue;
+              }
+              for (final entity in entries) {
+                if (entity is Directory) {
+                  queue.add(entity);
+                } else if (entity is File) {
+                  try {
+                    final rel = p.relative(entity.path, from: root.path).replaceAll('\\', '/');
+                    final stat = await entity.stat();
+                    items.add({
+                      'type': type,
+                      'rel': rel,
+                      'name': p.basename(entity.path),
+                      'size': stat.size,
+                    });
+                  } catch (_) {}
+                }
               }
             }
           }
@@ -226,31 +287,54 @@ class LanTransferService {
               : Uri.decodeComponent(rawName);
           final safeRel = sanitizeRelativePath(decodedCandidate);
           if (safeRel.isEmpty) {
+            await safeDrainRequest();
             req.response.statusCode = 400;
             req.response.write('Invalid file path');
             await req.response.close();
             return;
           }
 
-          final targetDir = dirForType(targetType);
-          await targetDir.create(recursive: true);
+          var targetDir = dirForType(targetType);
           final segments = safeRel.split('/');
-          final outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
+          var outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
           if (!p.isWithin(targetDir.path, outFile.path)) {
+            await safeDrainRequest();
             req.response.statusCode = 400;
             req.response.write('Invalid target path');
             await req.response.close();
             return;
           }
-          await outFile.parent.create(recursive: true);
-          final sink = outFile.openWrite();
-          await sink.addStream(req);
-          await sink.flush();
-          await sink.close();
+
+          IOSink sink;
+          try {
+            await outFile.parent.create(recursive: true);
+            sink = outFile.openWrite();
+          } catch (_) {
+            // Fallback to private app romsDir if Android Scoped Storage denies write
+            if (targetType == 'rom' && fallbackRomsDir != null) {
+              targetDir = fallbackRomsDir;
+              effectiveRomsDir = fallbackRomsDir;
+              outFile = File(p.normalize(p.joinAll([targetDir.path, ...segments])));
+              await outFile.parent.create(recursive: true);
+              sink = outFile.openWrite();
+            } else {
+              rethrow;
+            }
+          }
+
+          requestConsumed = true;
+          try {
+            await sink.addStream(req);
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
 
           final sizeKb = ((await outFile.length()) / 1024).toStringAsFixed(1);
           _log('已接收 [$targetType]：$safeRel ($sizeKb KB)');
-          onFileReceived(targetType, outFile);
+          try {
+            onFileReceived(targetType, outFile);
+          } catch (_) {}
 
           req.response.statusCode = 200;
           req.response.headers.contentType = ContentType.json;
@@ -259,13 +343,16 @@ class LanTransferService {
           return;
         }
 
+        await safeDrainRequest();
         req.response.statusCode = 404;
         await req.response.close();
       } catch (e) {
         _log('傳檔錯誤：$e');
+        await safeDrainRequest();
         try {
           req.response.statusCode = 500;
-          req.response.write('Error: $e');
+          req.response.headers.contentType = ContentType.text;
+          req.response.write('Server error: $e');
           await req.response.close();
         } catch (_) {}
       }
@@ -711,12 +798,15 @@ class LanTransferService {
   button.secondary{background:#0f766e}
   button.secondary:hover{background:#115e59}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;margin-top:6px}
+  .ok{background:#064e3b;color:#6ee7b7}
+  .err{background:#7f1d1d;color:#fca5a5}
   .folder-hdr{display:flex;justify-content:space-between;align-items:center;background:#1d2432;padding:8px 12px;border-radius:10px;margin-top:10px;font-size:13.5px;font-weight:600;color:#93c5fd}
   .folder-hdr button{margin-top:0;padding:5px 10px;font-size:12px;background:#059669}
   .file-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #242c3c;gap:10px;font-size:13px}
   .file-item a{color:#34d399;text-decoration:none;font-weight:600;white-space:nowrap}
   progress{width:100%;height:12px;margin-top:10px;display:none}
-  #status{margin-top:10px;font-size:13px;color:#34d399;white-space:pre-wrap;max-height:200px;overflow:auto}
+  #status{margin-top:10px;font-size:13px;color:#34d399;white-space:pre-wrap;max-height:220px;overflow:auto}
 </style>
 </head>
 <body>
@@ -724,6 +814,7 @@ class LanTransferService {
   <div class="card">
     <h1>掌機模擬器 · Wi-Fi 雙向傳檔中心</h1>
     <p>裝置：$_deviceLabel ｜ 支援「多個檔案」與「整個資料夾（含全部子資料夾）」高速互傳。</p>
+    <div id="connBadge" class="pill ok">連線檢測中...</div>
     <label>① 上傳到本裝置的分類</label>
     <select id="type">
       <option value="rom">遊戲 ROM 檔案（上傳後自動加入我的遊戲）</option>
@@ -756,41 +847,95 @@ class LanTransferService {
 </div>
 <script>
 let currentFiles = [];
+let folderKeys = [];
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function checkConn() {
+  const badge = document.getElementById('connBadge');
+  try {
+    const res = await fetch('/api/info', { cache: 'no-store' });
+    if (res.ok) {
+      const info = await res.json();
+      badge.className = 'pill ok';
+      badge.textContent = '● 已連線：' + (info.device || '掌機模擬器');
+      return true;
+    }
+  } catch (_) {}
+  badge.className = 'pill err';
+  badge.textContent = '● 連線中斷：請確認手機「掌機模擬器」仍在前景、螢幕未關閉，且伺服器已啟動';
+  return false;
+}
+
+async function uploadOneWithRetry(url, file) {
+  let lastErr = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+        cache: 'no-store'
+      });
+      if (res.ok) return { ok: true, error: '' };
+      lastErr = 'HTTP ' + res.status + ' ' + (await res.text());
+    } catch (e) {
+      lastErr = String(e);
+      if (attempt < 2) await new Promise(r => setTimeout(r, 600));
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
 async function uploadList(fileList) {
   const files = Array.from(fileList || []);
   const type = document.getElementById('type').value;
   const st = document.getElementById('status');
   const prog = document.getElementById('prog');
   if (!files.length) { st.textContent = '請先選擇檔案或資料夾。'; return; }
+  const alive = await checkConn();
+  if (!alive) {
+    st.textContent = '無法連線至手機／電腦伺服器！請確認接收端的「掌機模擬器」Wi-Fi 伺服器仍在運行、手機螢幕未熄滅，且未切換到其他 App。';
+    return;
+  }
   prog.style.display = 'block';
   prog.max = files.length;
   prog.value = 0;
   let ok = 0, fail = 0;
+  const failDetails = [];
   st.textContent = '準備上傳共 ' + files.length + ' 個檔案...\\n';
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     const rel = f.webkitRelativePath && f.webkitRelativePath.length ? f.webkitRelativePath : f.name;
     st.textContent = '上傳中 (' + (i + 1) + '/' + files.length + ')：' + rel + '\\n已成功：' + ok + '，失敗：' + fail;
-    try {
-      const res = await fetch(
-        '/upload?type=' + encodeURIComponent(type) +
-        '&name=' + encodeURIComponent(f.name) +
-        '&rel=' + encodeURIComponent(rel),
-        { method: 'POST', body: f }
-      );
-      if (res.ok) ok++; else fail++;
-    } catch (_) { fail++; }
+    const url = '/upload?type=' + encodeURIComponent(type) +
+      '&name=' + encodeURIComponent(f.name) +
+      '&rel=' + encodeURIComponent(rel);
+    const r = await uploadOneWithRetry(url, f);
+    if (r.ok) ok++;
+    else {
+      fail++;
+      if (failDetails.length < 8) failDetails.push(rel + ' -> ' + r.error);
+    }
     prog.value = i + 1;
   }
-  st.textContent = '全部上傳完成！共 ' + files.length + ' 個檔案（成功 ' + ok + '，失敗 ' + fail + '）。';
+  let summary = '全部上傳完成！共 ' + files.length + ' 個檔案（成功 ' + ok + '，失敗 ' + fail + '）。';
+  if (failDetails.length) {
+    summary += '\\n失敗原因（前幾筆）：\\n' + failDetails.join('\\n');
+  }
+  st.textContent = summary;
+  await checkConn();
   loadFiles();
 }
 
-async function downloadFolder(folderKey) {
+async function downloadFolderByIdx(idx) {
+  const folderKey = idx < 0 ? '__ALL__' : folderKeys[idx];
   const type = document.getElementById('browseType').value;
   const items = currentFiles.filter(f => {
-    const idx = f.rel.lastIndexOf('/');
-    const fk = idx > 0 ? f.rel.substring(0, idx) : '';
+    const slash = f.rel.lastIndexOf('/');
+    const fk = slash > 0 ? f.rel.substring(0, slash) : '';
     return folderKey === '__ALL__' || fk === folderKey;
   });
   for (const f of items) {
@@ -809,7 +954,11 @@ async function loadFiles() {
   const box = document.getElementById('fileList');
   box.textContent = '讀取清單中...';
   try {
-    const res = await fetch('/api/files?type=' + encodeURIComponent(type));
+    const res = await fetch('/api/files?type=' + encodeURIComponent(type), { cache: 'no-store' });
+    if (!res.ok) {
+      box.textContent = '讀取失敗 (HTTP ' + res.status + '): ' + (await res.text());
+      return;
+    }
     const data = await res.json();
     currentFiles = data.files || [];
     if (!currentFiles.length) {
@@ -823,23 +972,26 @@ async function loadFiles() {
       if (!groups[fk]) groups[fk] = [];
       groups[fk].push(f);
     }
-    let html = '<button class="secondary" style="width:100%;margin-top:0;margin-bottom:8px" onclick="downloadFolder(\\'__ALL__\\')">一鍵批次下載全部（' + currentFiles.length + ' 個檔案）</button>';
-    for (const fk of Object.keys(groups).sort()) {
+    folderKeys = Object.keys(groups).sort();
+    let html = '<button class="secondary" style="width:100%;margin-top:0;margin-bottom:8px" onclick="downloadFolderByIdx(-1)">一鍵批次下載全部（' + currentFiles.length + ' 個檔案）</button>';
+    folderKeys.forEach((fk, idx) => {
       const arr = groups[fk];
-      const label = fk ? ('資料夾：' + fk + '（' + arr.length + ' 個檔案）') : ('根目錄檔案（' + arr.length + ' 個檔案）');
-      html += '<div class="folder-hdr"><span>' + label + '</span><button onclick="downloadFolder(' + JSON.stringify(fk) + ')">下載整個資料夾</button></div>';
+      const label = fk ? ('資料夾：' + escHtml(fk) + '（' + arr.length + ' 個檔案）') : ('根目錄檔案（' + arr.length + ' 個檔案）');
+      html += '<div class="folder-hdr"><span>' + label + '</span><button onclick="downloadFolderByIdx(' + idx + ')">下載整個資料夾</button></div>';
       html += arr.map(f => {
         const kb = f.size < 1048576 ? (f.size / 1024).toFixed(1) + ' KB' : (f.size / 1048576).toFixed(1) + ' MB';
         const href = '/download?type=' + encodeURIComponent(type) + '&rel=' + encodeURIComponent(f.rel);
-        return '<div class="file-item"><span>' + f.rel + ' (' + kb + ')</span><a href="' + href + '">下載</a></div>';
+        return '<div class="file-item"><span>' + escHtml(f.rel) + ' (' + kb + ')</span><a href="' + href + '">下載</a></div>';
       }).join('');
-    }
+    });
     box.innerHTML = html;
   } catch (e) {
-    box.textContent = '讀取失敗: ' + e;
+    box.textContent = '讀取失敗（請確認手機螢幕未休眠、掌機模擬器 Wi-Fi 伺服器未關閉）：' + e;
   }
 }
+checkConn();
 loadFiles();
+setInterval(checkConn, 5000);
 </script>
 </body>
 </html>

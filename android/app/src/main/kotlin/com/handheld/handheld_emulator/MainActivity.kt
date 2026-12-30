@@ -2,6 +2,7 @@ package com.handheld.handheld_emulator
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -9,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -21,8 +23,27 @@ class MainActivity : FlutterActivity() {
         private const val PC_BRIDGE_CHANNEL = "com.handheld.handheld_emulator/pc_bridge"
     }
 
+    private var currentOrientationMode: String = "autoSensor"
+
+    override fun onResume() {
+        super.onResume()
+        applyNativeOrientation(currentOrientationMode)
+    }
+
+    private fun applyNativeOrientation(mode: String) {
+        currentOrientationMode = mode
+        requestedOrientation = when (mode) {
+            "landscapeOnly" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portraitOnly" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            // SCREEN_ORIENTATION_SENSOR follows the physical gravity sensor even when
+            // Android system "Portrait Lock / Auto-rotate OFF" is enabled.
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        applyNativeOrientation(currentOrientationMode)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PC_BRIDGE_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -32,6 +53,22 @@ class MainActivity : FlutterActivity() {
                     }
                     "isWifiConnected" -> {
                         result.success(checkWifiConnected())
+                    }
+                    "setNativeOrientation" -> {
+                        val mode = call.argument<String>("mode") ?: "autoSensor"
+                        runOnUiThread { applyNativeOrientation(mode) }
+                        result.success(true)
+                    }
+                    "setKeepScreenOn" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        runOnUiThread {
+                            if (enabled) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                        result.success(true)
                     }
                     "bringToFront" -> {
                         try {

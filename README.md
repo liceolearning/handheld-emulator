@@ -1,4 +1,4 @@
-# Handheld Emulator (`掌機模擬器`) v2.4.0
+# Handheld Emulator (`掌機模擬器`) v2.4.1
 
 > **Language / 語言**：English ([README.md](./README.md)) | **[繁體中文說明書 (README.zh-TW.md)](./README.zh-TW.md)**
 
@@ -50,7 +50,7 @@ Ensure your phone and Windows 11 PC are on the **same Wi-Fi network**.
 ## Running & Building on Windows 11 (x64)
 
 ### Beginner Mode (Zero Developer Tools Needed)
-1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.0-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.0` from GitHub Releases, extract to `dist_win11`, and launch immediately!
+1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.1-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.1` from GitHub Releases, extract to `dist_win11`, and launch immediately!
 
 ### Local Compilation Mode (If You Have Flutter + Visual Studio 2022 C++)
 1. Install [Flutter SDK](https://docs.flutter.dev/get-started/install/windows) (e.g., `C:\flutter`) and [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/) with **"Desktop development with C++"**.

@@ -615,5 +615,44 @@ void main() {
     expect(controller.getConsoleCoverFile('gba'), isNotNull);
     await controller.clearConsoleCover('gba');
     expect(controller.getConsoleCoverFile('gba'), isNull);
+
+    // 6. v2.4.1 LanTransferService automatic fallback when custom romsDir is unwritable
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+    final fallbackRoms = Directory(p.join(tmpDir.path, 'fallback_roms'))..createSync();
+    final unwritableRoms = Directory('/proc/nonexistent_scoped_roms');
+    final srv = LanTransferService();
+    final cli = LanTransferService();
+    addTearDown(() async {
+      await srv.stop();
+      cli.stopDiscovery();
+    });
+    const port241 = 18119;
+    await srv.start(
+      romsDir: unwritableRoms,
+      fallbackRomsDir: fallbackRoms,
+      biosDir: Directory(p.join(tmpDir.path, 'b241')),
+      coresDir: Directory(p.join(tmpDir.path, 'c241')),
+      savesDir: Directory(p.join(tmpDir.path, 's241')),
+      port: port241,
+      onFileReceived: (_, _) {},
+    );
+    final upFile = File(p.join(tmpDir.path, 'Marie.exe'))..writeAsBytesSync([0x4D, 0x5A, 0x90]);
+    final sendFallback = await cli.sendFileToPeer(
+      baseUrl: 'http://127.0.0.1:$port241',
+      targetType: 'rom',
+      file: upFile,
+      relativePath: 'GameDir/Marie.exe',
+    );
+    expect(sendFallback.ok, isTrue);
+    expect(File(p.join(fallbackRoms.path, 'GameDir', 'Marie.exe')).existsSync(), isTrue);
+    final browseFallback = await cli.fetchPeerFiles(
+      baseUrl: 'http://127.0.0.1:$port241',
+      targetType: 'rom',
+    );
+    expect(browseFallback.ok, isTrue);
+    expect(browseFallback.files.any((f) => f.relativePath == 'GameDir/Marie.exe'), isTrue);
   });
 }

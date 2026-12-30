@@ -911,6 +911,9 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
   @override
   void dispose() {
     widget.controller.lanService.stopDiscovery();
+    if (!widget.controller.lanService.isRunning) {
+      widget.controller.pcTranslationService.setKeepScreenOn(false);
+    }
     _peerUrlCtrl.dispose();
     super.dispose();
   }
@@ -926,15 +929,32 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
     final lan = widget.controller.lanService;
     if (lan.isRunning) {
       await lan.stop();
+      await widget.controller.pcTranslationService.setKeepScreenOn(false);
     } else {
+      await widget.controller.pcTranslationService.setKeepScreenOn(true);
       await lan.start(
         romsDir: widget.controller.romsDir,
+        fallbackRomsDir: widget.controller.defaultRomsDir,
         biosDir: widget.controller.biosDir,
         coresDir: widget.controller.coresDir,
         savesDir: widget.controller.savesDir,
         onFileReceived: (type, file) async {
           if (type == 'rom') {
-            await widget.controller.importRomFile(file, copyToRomsDir: false);
+            final ext = p.extension(file.path).toLowerCase().replaceFirst('.', '');
+            final isKnownRom = ConsoleCatalog.detectByExtension(
+                  ext,
+                  filePath: file.path,
+                  allowUncertainExecutables: false,
+                ) !=
+                null;
+            final isConfirmedExe =
+                ConsoleCatalog.detectConfirmableExecutableConsole(ext, p.basename(file.path)) !=
+                    null;
+            if (isKnownRom || isConfirmedExe) {
+              try {
+                await widget.controller.importRomFile(file, copyToRomsDir: false);
+              } catch (_) {}
+            }
           }
           if (mounted) setState(() {});
         },

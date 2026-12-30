@@ -123,6 +123,24 @@ class PcTranslationService {
     } catch (_) {}
   }
 
+  /// Sets Android ActivityInfo.SCREEN_ORIENTATION_SENSOR / SENSOR_LANDSCAPE / PORTRAIT
+  /// so physical device rotation works even when Android's system Portrait Lock is ON.
+  Future<void> setNativeAndroidOrientation(String mode) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('setNativeOrientation', {'mode': mode});
+    } catch (_) {}
+  }
+
+  /// Keeps Android screen awake during Wi-Fi file/folder transfers so the OS does not
+  /// suspend the local HTTP server mid-transfer.
+  Future<void> setKeepScreenOn(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('setKeepScreenOn', {'enabled': enabled});
+    } catch (_) {}
+  }
+
   /// Discovers 16KB-aligned Libretro cores bundled inside the signed Android APK/AAB
   /// (used by Google Play Store builds with zero runtime binary downloading).
   Future<Map<String, String>> discoverBundledAndroidCores() async {
