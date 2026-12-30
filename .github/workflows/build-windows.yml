@@ -36,23 +36,23 @@ jobs:
           Copy-Item "README.md" -Destination "build\windows\x64\runner\Release\" -Force
           Copy-Item "build_win11.bat" -Destination "build\windows\x64\runner\Release\" -Force
           Copy-Item "build_windows.bat" -Destination "build\windows\x64\runner\Release\" -Force
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.3.0-win11-x64.zip" -Force
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.4.0-win11-x64.zip" -Force
 
       - name: Upload Windows 11 Portable Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: handheld-emu-v2.3.0-win11-x64
-          path: handheld-emu-v2.3.0-win11-x64.zip
+          name: handheld-emu-v2.4.0-win11-x64
+          path: handheld-emu-v2.4.0-win11-x64.zip
 
-      - name: Publish portable ZIP to GitHub Release v2.3.0
+      - name: Publish portable ZIP to GitHub Release v2.4.0
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Continue"
-          gh release view v2.3.0 2>$null
+          gh release view v2.4.0 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v2.3.0 --title "Handheld Emulator v2.3.0 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.3.0: Wi-Fi one-tap batch cover download, ROM file rename, and entire-folder bidirectional Wi-Fi transfer."
+            gh release create v2.4.0 --title "Handheld Emulator v2.4.0 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.4.0: fixed Android Google Drive OAuth background DNS retry, no auto-scan on folder path change, Win11 .exe/.com/.bat game confirmation filter, one-tap remove all games & cores, online/custom thumbnails for all consoles, and half-size console tiles on 1920x1080 Win11 displays."
           }
           $ErrorActionPreference = "Stop"
-          gh release upload v2.3.0 "handheld-emu-v2.3.0-win11-x64.zip" "build_win11.bat" --clobber
+          gh release upload v2.4.0 "handheld-emu-v2.4.0-win11-x64.zip" "build_win11.bat" --clobber

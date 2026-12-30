@@ -20,6 +20,22 @@ import 'libretro_ffi_service.dart';
 import 'netplay_service.dart';
 import 'pc_translation_service.dart';
 
+/// Represents a `.exe`, `.com`, or `.bat` file found during folder scanning that passed
+/// the non-game exclusion filter and awaits explicit user confirmation before being added.
+class PendingExecutableCandidate {
+  const PendingExecutableCandidate({
+    required this.file,
+    required this.consoleId,
+    required this.relativePath,
+    required this.sizeBytes,
+  });
+
+  final File file;
+  final String consoleId; // 'pc_win' or 'dos'
+  final String relativePath;
+  final int sizeBytes;
+}
+
 class AppController extends ChangeNotifier {
   AppController();
 
@@ -41,7 +57,10 @@ class AppController extends ChangeNotifier {
   Map<String, VirtualPadConfig> padConfigs = {};
   Map<String, String> installedCoresById = {}; // coreSpec.id -> core file path
   Map<String, String> bundledCoresById = {}; // coreSpec.id -> libcore_<id>.so inside APK/AAB
+  Set<String> disabledBundledCoreIds = {}; // Bundled Android cores removed by user
   Set<String> installedAndroidPcPackages = {}; // Detected installed Wine+Box64+DXVK APKs
+  Map<String, String> consoleCoverPaths = {}; // consoleId -> local cached cover image path
+  Map<String, String> consoleCoverUrls = {}; // consoleId -> optional remote cover image URL
 
   // Global shared keyboard/gamepad profile + optional per-game overrides (keyed by game.romHash)
   ControlMappingProfile globalControlProfile = ControlMappingProfile();
@@ -55,7 +74,10 @@ class AppController extends ChangeNotifier {
   /// settings never revert to defaultRomsDir after SAF approval.
   static String decodeAndroidTreeUri(String raw) {
     final trimmed = raw.trim();
-    if (!trimmed.startsWith('content://')) return trimmed;
+    if (trimmed.isEmpty) return '';
+    if (!trimmed.startsWith('content://') && !trimmed.startsWith('/tree/')) {
+      return trimmed;
+    }
     final treeIdx = trimmed.indexOf('/tree/');
     if (treeIdx < 0) return trimmed;
     var encoded = trimmed.substring(treeIdx + 6);
@@ -76,7 +98,7 @@ class AppController extends ChangeNotifier {
   String get displayRomsDirPath {
     final custom = settings.customRomsDirPath.trim();
     if (custom.isNotEmpty) {
-      return custom.startsWith('content://') ? decodeAndroidTreeUri(custom) : custom;
+      return decodeAndroidTreeUri(custom);
     }
     final tree = settings.customRomsTreeUri.trim();
     if (tree.isNotEmpty) return decodeAndroidTreeUri(tree);
@@ -86,8 +108,8 @@ class AppController extends ChangeNotifier {
   Directory get romsDir {
     final custom = settings.customRomsDirPath.trim();
     if (custom.isNotEmpty) {
-      final resolved = custom.startsWith('content://') ? decodeAndroidTreeUri(custom) : custom;
-      if (!resolved.startsWith('content://')) {
+      final resolved = decodeAndroidTreeUri(custom);
+      if (!resolved.startsWith('content://') && !resolved.startsWith('/tree/')) {
         return Directory(resolved);
       }
     }
@@ -99,6 +121,7 @@ class AppController extends ChangeNotifier {
   Directory get coresDir => Directory(p.join(appDataDir!.path, 'cores'));
   Directory get screenshotsDir => Directory(p.join(appDataDir!.path, 'screenshots'));
   Directory get coversDir => Directory(p.join(appDataDir!.path, 'covers'));
+  Directory get consoleCoversDir => Directory(p.join(appDataDir!.path, 'console_covers'));
 
   bool isInitialized = false;
   bool isSyncing = false;
@@ -200,6 +223,31 @@ class AppController extends ChangeNotifier {
       } catch (_) {}
     }
 
+    final disabledBundledJson = prefs.getString('disabled_bundled_cores_json');
+    if (disabledBundledJson != null) {
+      try {
+        disabledBundledCoreIds = (jsonDecode(disabledBundledJson) as List)
+            .map((e) => e.toString())
+            .toSet();
+      } catch (_) {}
+    }
+
+    final consoleCoverPathsJson = prefs.getString('console_cover_paths_json');
+    if (consoleCoverPathsJson != null) {
+      try {
+        consoleCoverPaths = (jsonDecode(consoleCoverPathsJson) as Map<String, dynamic>)
+            .map((k, v) => MapEntry(k, v.toString()));
+      } catch (_) {}
+    }
+
+    final consoleCoverUrlsJson = prefs.getString('console_cover_urls_json');
+    if (consoleCoverUrlsJson != null) {
+      try {
+        consoleCoverUrls = (jsonDecode(consoleCoverUrlsJson) as Map<String, dynamic>)
+            .map((k, v) => MapEntry(k, v.toString()));
+      } catch (_) {}
+    }
+
     await driveService.loadSavedSession();
     bundledCoresById = Map<String, String>.from(
       await pcTranslationService.discoverBundledAndroidCores(),
@@ -251,6 +299,9 @@ class AppController extends ChangeNotifier {
     await prefs.setString('saves_json', jsonEncode(saveSlots.map((e) => e.toJson()).toList()));
     await prefs.setString('cheats_json', jsonEncode(cheats.map((e) => e.toJson()).toList()));
     await prefs.setString('cores_by_id_json', jsonEncode(installedCoresById));
+    await prefs.setString('disabled_bundled_cores_json', jsonEncode(disabledBundledCoreIds.toList()));
+    await prefs.setString('console_cover_paths_json', jsonEncode(consoleCoverPaths));
+    await prefs.setString('console_cover_urls_json', jsonEncode(consoleCoverUrls));
     await prefs.setString(
       'pads_json',
       jsonEncode(padConfigs.map((k, v) => MapEntry(k, v.toJson()))),
@@ -383,7 +434,8 @@ class AppController extends ChangeNotifier {
   }
 
   // --- Multi-Core Helpers & Per-ROM Core Binding / Reset ---
-  bool isBundledCore(String coreId) => bundledCoresById.containsKey(coreId);
+  bool isBundledCore(String coreId) =>
+      bundledCoresById.containsKey(coreId) && !disabledBundledCoreIds.contains(coreId);
 
   File? getDownloadedCoreFile(String coreId) {
     final path = installedCoresById[coreId];
@@ -394,7 +446,7 @@ class AppController extends ChangeNotifier {
   }
 
   bool isCoreInstalled(String coreId) {
-    if (bundledCoresById.containsKey(coreId)) return true;
+    if (isBundledCore(coreId)) return true;
     final pcSys = ConsoleCatalog.byId('pc_win');
     for (final c in pcSys.availableCores) {
       if (c.id == coreId && c.isApkInstallerCore) {
@@ -436,9 +488,11 @@ class AppController extends ChangeNotifier {
       return game.customCorePath;
     }
     final spec = resolveSelectedCoreSpec(game);
-    final bundled = bundledCoresById[spec.id];
-    if (bundled != null && bundled.isNotEmpty) {
-      return bundled;
+    if (isBundledCore(spec.id)) {
+      final bundled = bundledCoresById[spec.id];
+      if (bundled != null && bundled.isNotEmpty) {
+        return bundled;
+      }
     }
     final path = installedCoresById[spec.id];
     if (path != null && File(path).existsSync() && File(path).lengthSync() > 0) {
@@ -796,8 +850,16 @@ class AppController extends ChangeNotifier {
   }
 
   /// Recursively scans a folder (including ALL subfolders and files).
-  /// Supports both standard filesystem paths (Win11 / Android local) and Android SAF `content://` URIs.
-  Future<({int added, int scannedFiles, String message})> scanUriForRoms(
+  /// Dedicated console ROMs are auto-added; `.exe` / `.com` / `.bat` files are strictly
+  /// filtered to exclude non-game system/installer/utility files, and surviving candidates
+  /// are returned in [pendingExecutables] so only user-confirmed real games are added.
+  Future<({
+    int added,
+    int scannedFiles,
+    int skippedNonGames,
+    List<PendingExecutableCandidate> pendingExecutables,
+    String message,
+  })> scanUriForRoms(
     Uri uri, {
     String? forcedConsoleId,
   }) async {
@@ -813,14 +875,37 @@ class AppController extends ChangeNotifier {
         destDir: safDest.path,
       );
       var added = 0;
+      var skippedNonGames = 0;
+      final pending = <PendingExecutableCandidate>[];
       for (final item in items) {
         final localPath = item['localPath'] ?? '';
         final relPath = item['relativePath'] ?? localPath;
         if (localPath.isEmpty) continue;
         final ext = p.extension(localPath).toLowerCase().replaceFirst('.', '');
+        if (ConsoleCatalog.uncertainExecutableExts.contains(ext)) {
+          final candidateConsole = ConsoleCatalog.detectConfirmableExecutableConsole(ext, relPath);
+          if (candidateConsole == null) {
+            skippedNonGames++;
+          } else {
+            final f = File(localPath);
+            pending.add(
+              PendingExecutableCandidate(
+                file: f,
+                consoleId: forcedConsoleId ?? candidateConsole,
+                relativePath: relPath,
+                sizeBytes: f.existsSync() ? f.lengthSync() : 0,
+              ),
+            );
+          }
+          continue;
+        }
         final match = forcedConsoleId != null
             ? ConsoleCatalog.byId(forcedConsoleId)
-            : ConsoleCatalog.detectByExtension(ext, filePath: relPath);
+            : ConsoleCatalog.detectByExtension(
+                ext,
+                filePath: relPath,
+                allowUncertainExecutables: false,
+              );
         if (match != null && match.extensions.contains(ext)) {
           await importRomFile(
             File(localPath),
@@ -830,10 +915,15 @@ class AppController extends ChangeNotifier {
           added++;
         }
       }
+      final extra = pending.isNotEmpty
+          ? '；另有 ${pending.length} 個 .exe/.com/.bat 候選檔待您確認是否為遊戲'
+          : '';
       return (
         added: added,
         scannedFiles: items.length,
-        message: '已深度掃描全部子資料夾，自動加入 $added 款完全符合的遊戲',
+        skippedNonGames: skippedNonGames,
+        pendingExecutables: pending,
+        message: '已深度掃描全部子資料夾，自動加入 $added 款遊戲$extra',
       );
     }
 
@@ -842,15 +932,29 @@ class AppController extends ChangeNotifier {
     return res;
   }
 
-  Future<({int added, int scannedFiles, String message})> scanDirectoryDetailed(
+  Future<({
+    int added,
+    int scannedFiles,
+    int skippedNonGames,
+    List<PendingExecutableCandidate> pendingExecutables,
+    String message,
+  })> scanDirectoryDetailed(
     Directory dir, {
     String? forcedConsoleId,
   }) async {
     if (!await dir.exists()) {
-      return (added: 0, scannedFiles: 0, message: '找不到指定資料夾：${dir.path}');
+      return (
+        added: 0,
+        scannedFiles: 0,
+        skippedNonGames: 0,
+        pendingExecutables: const <PendingExecutableCandidate>[],
+        message: '找不到指定資料夾：${dir.path}',
+      );
     }
     var added = 0;
     var scannedFiles = 0;
+    var skippedNonGames = 0;
+    final pending = <PendingExecutableCandidate>[];
     final queue = <Directory>[dir];
 
     while (queue.isNotEmpty) {
@@ -867,9 +971,35 @@ class AppController extends ChangeNotifier {
         } else if (entity is File) {
           scannedFiles++;
           final ext = p.extension(entity.path).toLowerCase().replaceFirst('.', '');
+          if (ConsoleCatalog.uncertainExecutableExts.contains(ext)) {
+            final rel = p.relative(entity.path, from: dir.path).replaceAll('\\', '/');
+            final candidateConsole =
+                ConsoleCatalog.detectConfirmableExecutableConsole(ext, rel);
+            if (candidateConsole == null) {
+              skippedNonGames++;
+            } else {
+              var size = 0;
+              try {
+                size = await entity.length();
+              } catch (_) {}
+              pending.add(
+                PendingExecutableCandidate(
+                  file: entity,
+                  consoleId: forcedConsoleId ?? candidateConsole,
+                  relativePath: rel,
+                  sizeBytes: size,
+                ),
+              );
+            }
+            continue;
+          }
           final match = forcedConsoleId != null
               ? ConsoleCatalog.byId(forcedConsoleId)
-              : ConsoleCatalog.detectByExtension(ext, filePath: entity.path);
+              : ConsoleCatalog.detectByExtension(
+                  ext,
+                  filePath: entity.path,
+                  allowUncertainExecutables: false,
+                );
           if (match != null && match.extensions.contains(ext)) {
             await importRomFile(
               entity,
@@ -881,11 +1011,34 @@ class AppController extends ChangeNotifier {
         }
       }
     }
+    pending.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+    final parts = <String>['已掃描 $scannedFiles 個檔案，自動加入 $added 款遊戲'];
+    if (skippedNonGames > 0) parts.add('已自動排除 $skippedNonGames 個非遊戲執行檔');
+    if (pending.isNotEmpty) {
+      parts.add('${pending.length} 個 .exe/.com/.bat 待確認後才會加入');
+    }
     return (
       added: added,
       scannedFiles: scannedFiles,
-      message: '已掃描 $scannedFiles 個檔案（含全部子資料夾），自動加入 $added 款遊戲',
+      skippedNonGames: skippedNonGames,
+      pendingExecutables: pending,
+      message: parts.join(' · '),
     );
+  }
+
+  /// Imports only the `.exe` / `.com` / `.bat` candidates that the user explicitly confirmed as games.
+  Future<int> importConfirmedExecutables(List<PendingExecutableCandidate> confirmed) async {
+    var count = 0;
+    for (final item in confirmed) {
+      if (!await item.file.exists()) continue;
+      await importRomFile(
+        item.file,
+        forcedConsoleId: item.consoleId,
+        copyToRomsDir: false,
+      );
+      count++;
+    }
+    return count;
   }
 
   Future<int> scanDirectoryForRoms(Directory dir, {String? forcedConsoleId}) async {
@@ -1010,6 +1163,49 @@ class AppController extends ChangeNotifier {
 
   Future<void> removeGame(GameEntry game) => deleteGame(game, deleteRomFile: false);
 
+  /// One-tap removes ALL games from the library (both Android & Windows 11).
+  /// Optionally deletes physical ROM files and/or local save files.
+  Future<({int removedGames, int deletedRomFiles, int deletedSaves})> removeAllGames({
+    bool deleteRomFiles = false,
+    bool deleteLocalSaves = false,
+  }) async {
+    final snapshot = List<GameEntry>.from(games);
+    var deletedRoms = 0;
+    var deletedSaves = 0;
+    for (final g in snapshot) {
+      if (deleteRomFiles && !g.isBuiltInDemo) {
+        final f = File(g.romPath);
+        if (await f.exists()) {
+          try {
+            await f.delete();
+            deletedRoms++;
+          } catch (_) {}
+        }
+      }
+      if (deleteLocalSaves) {
+        final gameSaveDir = Directory(p.join(savesDir.path, g.consoleId, g.romHash));
+        if (await gameSaveDir.exists()) {
+          try {
+            await gameSaveDir.delete(recursive: true);
+            deletedSaves++;
+          } catch (_) {}
+        }
+      }
+    }
+    if (deleteLocalSaves) {
+      saveSlots.clear();
+    }
+    final removedCount = games.length;
+    games.clear();
+    await _saveMetadata();
+    notifyListeners();
+    return (
+      removedGames: removedCount,
+      deletedRomFiles: deletedRoms,
+      deletedSaves: deletedSaves,
+    );
+  }
+
   Future<void> attachIpsPatch(GameEntry game, File ipsFile) async {
     final dest = File(p.join(romsDir.path, game.consoleId, p.basename(ipsFile.path)));
     await dest.parent.create(recursive: true);
@@ -1028,6 +1224,7 @@ class AppController extends ChangeNotifier {
       await coreFile.copy(dest.path);
     }
     installedCoresById[coreId] = dest.path;
+    disabledBundledCoreIds.remove(coreId);
     await _saveMetadata();
     notifyListeners();
   }
@@ -1046,6 +1243,7 @@ class AppController extends ChangeNotifier {
     );
     if (res.ok && res.extractedCoreFile != null) {
       installedCoresById[core.id] = res.extractedCoreFile!.path;
+      disabledBundledCoreIds.remove(core.id);
       await _saveMetadata();
       if (res.requiresApkInstall && Platform.isAndroid) {
         final opened = await pcTranslationService.installDownloadedApk(
@@ -1083,6 +1281,65 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
     }
+    if (bundledCoresById.containsKey(coreId)) {
+      disabledBundledCoreIds.add(coreId);
+    }
+    await _saveMetadata();
+    notifyListeners();
+  }
+
+  /// One-tap removes ALL downloaded/imported compliant cores on Android & Windows 11.
+  /// When [alsoDisableBundled] is true, also unloads APK-bundled Android cores (restorable anytime).
+  Future<({int removedDownloaded, int disabledBundled, String message})> removeAllCompliantCores({
+    bool alsoDisableBundled = true,
+  }) async {
+    var removedCount = 0;
+    for (final path in installedCoresById.values.toList()) {
+      final f = File(path);
+      if (await f.exists()) {
+        try {
+          await f.delete();
+          removedCount++;
+        } catch (_) {}
+      }
+    }
+    installedCoresById.clear();
+
+    // Also sweep any leftover core files inside coresDir
+    if (await coresDir.exists()) {
+      try {
+        await for (final entity in coresDir.list(followLinks: false)) {
+          try {
+            await entity.delete(recursive: true);
+            removedCount++;
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    var disabledCount = 0;
+    if (alsoDisableBundled && bundledCoresById.isNotEmpty) {
+      for (final id in bundledCoresById.keys) {
+        if (disabledBundledCoreIds.add(id)) {
+          disabledCount++;
+        }
+      }
+    }
+
+    await _saveMetadata();
+    notifyListeners();
+    final msg = disabledCount > 0
+        ? '已一鍵移除全部合規核心（刪除 $removedCount 個已下載檔、停用 $disabledCount 個 APK 內建核心）'
+        : '已一鍵移除全部已下載合規核心（共清除 $removedCount 個檔案）';
+    return (
+      removedDownloaded: removedCount,
+      disabledBundled: disabledCount,
+      message: msg,
+    );
+  }
+
+  Future<void> restoreBundledCores() async {
+    disabledBundledCoreIds.clear();
     await _saveMetadata();
     notifyListeners();
   }
@@ -1619,6 +1876,14 @@ class AppController extends ChangeNotifier {
     '3do': 'The 3DO Company - 3DO',
     'vectrex': 'GCE - Vectrex',
     'pokemin': 'Nintendo - Pokemon Mini',
+    'scummvm': 'ScummVM',
+    'retro_pc': 'Commodore - Amiga',
+    'j2me': 'Mobile - J2ME',
+    'pc_win': 'DOS',
+    'game2048': '2048',
+    'mrboom': 'MrBoom',
+    'anarch': 'Wolfenstein 3D',
+    'gong': 'Magnavox - Odyssey2',
   };
 
   Future<({bool ok, String message})> setGameCoverFromLocalFile(
@@ -1863,5 +2128,205 @@ class AppController extends ChangeNotifier {
     game.coverUrl = null;
     await _saveMetadata();
     notifyListeners();
+  }
+
+  // --- Console Cover Thumbnails (ALL 29 Consoles: Online Download, URL, Local File, Reset) ---
+  static const Map<String, String> _consoleAssetNames = {
+    'pc_win': 'Microsoft - Xbox',
+    'wasm4': 'WASM-4',
+    'tic80': 'TIC-80',
+    'prboom': 'DOOM',
+    'scummvm': 'ScummVM',
+    'game2048': '2048',
+    'mrboom': 'MrBoom',
+    'anarch': 'Wolfenstein 3D',
+    'gong': 'Magnavox - Odyssey2',
+    'gba': 'Nintendo - Game Boy Advance',
+    'gb': 'Nintendo - Game Boy Color',
+    'nds': 'Nintendo - Nintendo DS',
+    'ngp': 'SNK - Neo Geo Pocket Color',
+    'wsc': 'Bandai - WonderSwan Color',
+    'vb': 'Nintendo - Virtual Boy',
+    'pokemin': 'Nintendo - Pokemon Mini',
+    'j2me': 'Mobile - J2ME',
+    'nes': 'Nintendo - Nintendo Entertainment System',
+    'snes': 'Nintendo - Super Nintendo Entertainment System',
+    'n64': 'Nintendo - Nintendo 64',
+    'ps1': 'Sony - PlayStation',
+    'md': 'Sega - Mega Drive - Genesis',
+    'sms': 'Sega - Master System - Mark III',
+    'saturn': 'Sega - Saturn',
+    'pce': 'NEC - PC Engine - TurboGrafx 16',
+    'atari2600': 'Atari - 2600',
+    '3do': 'The 3DO Company - 3DO',
+    'vectrex': 'GCE - Vectrex',
+    'arcade': 'FBNeo - Arcade Games',
+    'dos': 'DOS',
+    'retro_pc': 'Commodore - Amiga',
+  };
+
+  /// Returns the verified official Libretro RetroArch Assets PNG URL for any console.
+  static String officialConsoleCoverUrl(String consoleId) {
+    final name = _consoleAssetNames[consoleId] ?? 'default';
+    final encoded = Uri.encodeComponent('$name.png');
+    return 'https://raw.githubusercontent.com/libretro/retroarch-assets/master/xmb/systematic/png/$encoded';
+  }
+
+  File? getConsoleCoverFile(String consoleId) {
+    final path = consoleCoverPaths[consoleId];
+    if (path != null && path.isNotEmpty && File(path).existsSync()) {
+      return File(path);
+    }
+    return null;
+  }
+
+  Future<({bool ok, String message})> setConsoleCoverFromLocalFile(
+    String consoleId,
+    File imageFile,
+  ) async {
+    if (!await imageFile.exists()) {
+      return (ok: false, message: '找不到選擇的主機圖片檔案');
+    }
+    await consoleCoversDir.create(recursive: true);
+    final ext = p.extension(imageFile.path).toLowerCase();
+    final safeExt = (ext == '.png' || ext == '.jpg' || ext == '.jpeg' || ext == '.webp')
+        ? ext
+        : '.png';
+    final dest = File(p.join(consoleCoversDir.path, 'console_$consoleId$safeExt'));
+    await imageFile.copy(dest.path);
+    consoleCoverPaths[consoleId] = dest.path;
+    consoleCoverUrls.remove(consoleId);
+    await _saveMetadata();
+    notifyListeners();
+    return (ok: true, message: '已更換「${ConsoleCatalog.byId(consoleId).shortName}」本機縮圖');
+  }
+
+  Future<({bool ok, String message})> setConsoleCoverFromUrl(
+    String consoleId,
+    String rawUrl,
+  ) async {
+    final trimmed = rawUrl.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+      return (ok: false, message: '請輸入正確的 http:// 或 https:// 圖片網址');
+    }
+    final sysName = ConsoleCatalog.byId(consoleId).shortName;
+    try {
+      final resp = await http
+          .get(uri, headers: {'User-Agent': 'HandheldEmulator/2.4'})
+          .timeout(const Duration(seconds: 12));
+      if (resp.statusCode == 200 && resp.bodyBytes.length > 128) {
+        await consoleCoversDir.create(recursive: true);
+        final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+        final ext = ct.contains('jpeg') || ct.contains('jpg')
+            ? '.jpg'
+            : ct.contains('webp')
+                ? '.webp'
+                : '.png';
+        final dest = File(p.join(consoleCoversDir.path, 'console_$consoleId$ext'));
+        await dest.writeAsBytes(resp.bodyBytes, flush: true);
+        consoleCoverPaths[consoleId] = dest.path;
+        consoleCoverUrls[consoleId] = trimmed;
+        await _saveMetadata();
+        notifyListeners();
+        return (ok: true, message: '已從網路下載並套用「$sysName」主機縮圖');
+      }
+      return (ok: false, message: '網路主機縮圖下載失敗 (HTTP ${resp.statusCode})');
+    } catch (_) {
+      consoleCoverUrls[consoleId] = trimmed;
+      await _saveMetadata();
+      notifyListeners();
+      return (ok: true, message: '已儲存「$sysName」主機縮圖網址（連線後自動顯示）');
+    }
+  }
+
+  Future<({bool ok, String message})> downloadConsoleCoverOnline(String consoleId) =>
+      setConsoleCoverFromUrl(consoleId, officialConsoleCoverUrl(consoleId));
+
+  Future<void> clearConsoleCover(String consoleId) async {
+    final existing = consoleCoverPaths.remove(consoleId);
+    consoleCoverUrls.remove(consoleId);
+    if (existing != null && existing.isNotEmpty) {
+      try {
+        final f = File(existing);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+    await _saveMetadata();
+    notifyListeners();
+  }
+
+  /// One-tap Wi-Fi batch download of official thumbnails for ALL consoles in ConsoleCatalog.
+  Future<({bool ok, bool wifiBlocked, int downloaded, int skipped, int failed, String message})>
+      downloadAllConsoleCoversOnWifi({
+    bool forceAll = false,
+    bool ignoreWifiCheck = false,
+    bool Function()? shouldCancel,
+    void Function(int done, int total, String currentName)? onProgress,
+  }) async {
+    if (!ignoreWifiCheck) {
+      final onWifi = await isWifiConnected();
+      if (!onWifi) {
+        return (
+          ok: false,
+          wifiBlocked: true,
+          downloaded: 0,
+          skipped: 0,
+          failed: 0,
+          message: '目前未連上 Wi-Fi，已暫停一鍵下載全部主機縮圖。請連上 Wi-Fi 後再試，或點「仍強制下載」。',
+        );
+      }
+    }
+
+    final targets = <ConsoleSystem>[];
+    var skipped = 0;
+    for (final sys in ConsoleCatalog.all) {
+      final hasLocal = getConsoleCoverFile(sys.id) != null;
+      if (!forceAll && hasLocal) {
+        skipped++;
+      } else {
+        targets.add(sys);
+      }
+    }
+
+    if (targets.isEmpty) {
+      return (
+        ok: true,
+        wifiBlocked: false,
+        downloaded: 0,
+        skipped: skipped,
+        failed: 0,
+        message: '全部 $skipped 台主機均已下載縮圖！（若要重抓可勾選「覆蓋重抓已存在縮圖」）',
+      );
+    }
+
+    var downloaded = 0;
+    var failed = 0;
+    var done = 0;
+    for (final sys in targets) {
+      if (shouldCancel?.call() == true) break;
+      onProgress?.call(done, targets.length, sys.shortName);
+      final res = await downloadConsoleCoverOnline(sys.id);
+      if (res.ok) {
+        downloaded++;
+      } else {
+        failed++;
+      }
+      done++;
+      onProgress?.call(done, targets.length, sys.shortName);
+    }
+
+    final canceled = shouldCancel?.call() == true;
+    final msg = canceled
+        ? '已停止下載：已完成 $downloaded 台主機縮圖，略過 $skipped 台'
+        : '全部主機縮圖下載完成：成功 $downloaded 台，略過已有 $skipped 台${failed > 0 ? "，失敗 $failed 台" : ""}';
+    return (
+      ok: true,
+      wifiBlocked: false,
+      downloaded: downloaded,
+      skipped: skipped,
+      failed: failed,
+      message: msg,
+    );
   }
 }

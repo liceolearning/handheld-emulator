@@ -33,6 +33,21 @@ class MainActivity : FlutterActivity() {
                     "isWifiConnected" -> {
                         result.success(checkWifiConnected())
                     }
+                    "bringToFront" -> {
+                        try {
+                            val intent = Intent(this, MainActivity::class.java).apply {
+                                addFlags(
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                        Intent.FLAG_ACTIVITY_NEW_TASK
+                                )
+                            }
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
                     "persistTreeUri" -> {
                         val uriStr = call.argument<String>("treeUri")
                         if (uriStr.isNullOrBlank()) {

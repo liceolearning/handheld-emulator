@@ -58,18 +58,29 @@ class _HomeShellState extends State<HomeShell> {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('正在自動掃描資料夾與全部子資料夾，請稍候...'),
+          content: Text('正在自動掃描資料夾與全部子資料夾（非遊戲執行檔會自動排除），請稍候...'),
           duration: Duration(seconds: 2),
         ),
       );
     }
     try {
       final res = await widget.controller.scanUriForRoms(uri);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(res.message), duration: const Duration(seconds: 4)),
+      if (!mounted) return;
+      var confirmedExeCount = 0;
+      if (res.pendingExecutables.isNotEmpty) {
+        confirmedExeCount = await showConfirmExecutablesDialog(
+          context,
+          widget.controller,
+          res.pendingExecutables,
         );
       }
+      if (!mounted) return;
+      final summary = confirmedExeCount > 0
+          ? '${res.message} · 已加入您確認的 $confirmedExeCount 款執行檔遊戲'
+          : res.message;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(summary), duration: const Duration(seconds: 4)),
+      );
     } finally {
       if (mounted) setState(() => _isScanningFolder = false);
     }
@@ -141,6 +152,11 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              Text(
+                '說明：變更路徑後僅儲存設定，不會自動掃描遊戲；如需匯入遊戲請手動點「掃描資料夾」。',
+                style: Theme.of(ctx).textTheme.bodySmall,
+              ),
             ],
           ),
         ),
@@ -158,25 +174,19 @@ class _HomeShellState extends State<HomeShell> {
               await c.setCustomRomsDirectory(val, treeUri: treeToSave);
               if (!ctx.mounted) return;
               Navigator.pop(ctx);
-              if (val.isNotEmpty) {
-                final scanTarget = c.settings.customRomsTreeUri.isNotEmpty
-                    ? Uri.parse(c.settings.customRomsTreeUri)
-                    : Uri.file(c.displayRomsDirPath);
-                final scanRes = await c.scanUriForRoms(scanTarget);
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('已儲存遊戲資料夾：${c.displayRomsDirPath} · ${scanRes.message}'),
-                    ),
-                  );
-                }
-              } else if (mounted) {
+              if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已恢復為預設遊戲資料夾')),
+                  SnackBar(
+                    content: Text(
+                      val.isNotEmpty
+                          ? '已儲存遊戲資料夾路徑：${c.displayRomsDirPath}（未自動掃描）'
+                          : '已恢復為預設遊戲資料夾路徑',
+                    ),
+                  ),
                 );
               }
             },
-            child: const Text('儲存並掃描'),
+            child: const Text('儲存路徑'),
           ),
         ],
       ),
@@ -283,7 +293,8 @@ class _HomeShellState extends State<HomeShell> {
       dialogTitle: '選擇自動同步資料夾（如 Win11 Google 雲端硬碟資料夾或 FolderSync 資料夾）',
     );
     if (uri == null) return;
-    final path = uri.scheme == 'file' ? uri.toFilePath() : uri.path;
+    final raw = uri.scheme == 'file' ? uri.toFilePath() : uri.toString();
+    final path = AppController.decodeAndroidTreeUri(raw);
     await widget.controller.setCloudSyncFolder(path);
     final res = await widget.controller.syncAllWithMirrorFolder();
     if (mounted) {
@@ -378,12 +389,23 @@ class _HomeShellState extends State<HomeShell> {
       _openOAuthSetupDialog();
       return;
     }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('正在開啟 Google 授權頁面，授權後請立即切回「掌機模擬器」完成連線...'),
+          duration: Duration(seconds: 4),
+        ),
+      );
+    }
     final res = await c.driveService.signInWithOAuth(
       clientId: c.settings.oauthClientId,
       clientSecret: c.settings.oauthClientSecret,
+      onAuthCodeReceived: () => c.pcTranslationService.bringAppToForeground(),
     );
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.message)));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message), duration: const Duration(seconds: 5)),
+      );
       setState(() {});
     }
     if (res.ok) {
@@ -547,7 +569,18 @@ class _HomeShellState extends State<HomeShell> {
     final c = widget.controller;
     final s = c.strings;
     final width = MediaQuery.of(context).size.width;
-    final crossAxisCount = width > 1100 ? 4 : width > 720 ? 3 : 2;
+    // Requirement #6: On Windows 11 / 1920x1080 displays, shrink console tiles to HALF size
+    // (8 columns on 1920x1080 instead of 4 = ~50% width & ~50% height per tile).
+    final isCompactDesktop = Platform.isWindows || width >= 720;
+    final crossAxisCount = width >= 1500
+        ? 8
+        : width >= 1200
+            ? 7
+            : width >= 960
+                ? 6
+                : width >= 720
+                    ? 4
+                    : 2;
 
     final allVisibleConsoles = ConsoleCatalog.all.where((sys) {
       if (kGooglePlayBuild && !Platform.isWindows && sys.isPcTranslationLayer) {
@@ -562,21 +595,22 @@ class _HomeShellState extends State<HomeShell> {
     }).toList();
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.all(isCompactDesktop ? 12 : 16),
       children: [
         Card(
           child: Padding(
-            padding: const EdgeInsets.all(16),
+            padding: EdgeInsets.all(isCompactDesktop ? 12 : 16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
                     CircleAvatar(
-                      radius: 22,
+                      radius: isCompactDesktop ? 18 : 22,
                       backgroundColor: Theme.of(context).colorScheme.primaryContainer,
                       child: Icon(
                         Icons.verified_user_rounded,
+                        size: isCompactDesktop ? 20 : 24,
                         color: Theme.of(context).colorScheme.primary,
                       ),
                     ),
@@ -593,7 +627,7 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -627,6 +661,11 @@ class _HomeShellState extends State<HomeShell> {
                       icon: const Icon(Icons.card_giftcard_rounded, size: 18),
                       label: const Text('免費無版權遊戲'),
                     ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => showBatchConsoleCoverDownloadDialog(context, c),
+                      icon: const Icon(Icons.image_search_rounded, size: 18),
+                      label: const Text('下載全部主機縮圖'),
+                    ),
                     OutlinedButton.icon(
                       onPressed: () {
                         Navigator.push(
@@ -643,7 +682,7 @@ class _HomeShellState extends State<HomeShell> {
             ),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(
@@ -667,16 +706,21 @@ class _HomeShellState extends State<HomeShell> {
             }).toList(),
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 6),
+        Text(
+          '提示：點擊各主機卡片右上角相機圖示（或長按卡片），即可網路下載或自訂該主機縮圖。',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: 10),
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           itemCount: filtered.length,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxisCount,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            childAspectRatio: 1.32,
+            mainAxisSpacing: isCompactDesktop ? 8 : 12,
+            crossAxisSpacing: isCompactDesktop ? 8 : 12,
+            childAspectRatio: isCompactDesktop ? 1.15 : 1.22,
           ),
           itemBuilder: (context, idx) {
             final sys = filtered[idx];
@@ -696,60 +740,92 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   );
                 },
+                onLongPress: () => showConsoleCoverDialog(context, c, sys),
                 child: Padding(
-                  padding: const EdgeInsets.all(14),
+                  padding: EdgeInsets.all(isCompactDesktop ? 8 : 10),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: sys.accentColor.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(sys.icon, color: sys.accentColor, size: 22),
+                          buildConsoleThumbnail(
+                            context,
+                            c,
+                            sys,
+                            size: isCompactDesktop ? 32 : 40,
+                            interactive: true,
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           Expanded(
-                            child: Align(
-                              alignment: Alignment.centerRight,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                decoration: BoxDecoration(
-                                  color: sys.isPcTranslationLayer
-                                      ? const Color(0xFF0EA5E9).withValues(alpha: 0.18)
-                                      : sys.isPhase2
-                                          ? Colors.orange.withValues(alpha: 0.18)
-                                          : coreReady
-                                              ? Colors.green.withValues(alpha: 0.18)
-                                              : Theme.of(context).colorScheme.surfaceContainerHighest,
-                                  borderRadius: BorderRadius.circular(10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Flexible(
+                                      child: Container(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: isCompactDesktop ? 5 : 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: sys.isPcTranslationLayer
+                                              ? const Color(0xFF0EA5E9).withValues(alpha: 0.18)
+                                              : sys.isPhase2
+                                                  ? Colors.orange.withValues(alpha: 0.18)
+                                                  : coreReady
+                                                      ? Colors.green.withValues(alpha: 0.18)
+                                                      : Theme.of(context)
+                                                          .colorScheme
+                                                          .surfaceContainerHighest,
+                                          borderRadius: BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          sys.isPcTranslationLayer
+                                              ? (Platform.isWindows ? 'Win11' : 'Wine')
+                                              : sys.isPhase2
+                                                  ? s.t('phase2_badge')
+                                                  : coreReady
+                                                      ? s.t('core_ready')
+                                                      : '$gameCount',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: isCompactDesktop ? 9.5 : 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: sys.isPcTranslationLayer
+                                                ? const Color(0xFF0EA5E9)
+                                                : sys.isPhase2
+                                                    ? Colors.orange
+                                                    : coreReady
+                                                        ? Colors.green
+                                                        : null,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(8),
+                                      onTap: () => showConsoleCoverDialog(context, c, sys),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(2),
+                                        child: Icon(
+                                          Icons.photo_camera_outlined,
+                                          size: isCompactDesktop ? 13 : 16,
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .onSurfaceVariant
+                                              .withValues(alpha: 0.75),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                child: Text(
-                                  sys.isPcTranslationLayer
-                                      ? (Platform.isWindows ? 'Win11 原生' : 'Wine/Box64')
-                                      : sys.isPhase2
-                                          ? s.t('phase2_badge')
-                                          : coreReady
-                                              ? s.t('core_ready')
-                                              : '$gameCount',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: sys.isPcTranslationLayer
-                                        ? const Color(0xFF0EA5E9)
-                                        : sys.isPhase2
-                                            ? Colors.orange
-                                            : coreReady
-                                                ? Colors.green
-                                                : null,
-                                  ),
-                                ),
-                              ),
+                              ],
                             ),
                           ),
                         ],
@@ -759,14 +835,19 @@ class _HomeShellState extends State<HomeShell> {
                         sys.shortName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                        style: TextStyle(
+                          fontSize: isCompactDesktop ? 13 : 16,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 1),
                       Text(
                         sys.displayName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              fontSize: isCompactDesktop ? 10.5 : 12,
+                            ),
                       ),
                     ],
                   ),
@@ -863,6 +944,14 @@ class _HomeShellState extends State<HomeShell> {
               onPressed: () => showBatchWifiCoverDownloadDialog(context, c),
               icon: const Icon(Icons.wifi_rounded, size: 18),
               label: const Text('Wi-Fi 一鍵下載縮圖'),
+            ),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: Theme.of(context).colorScheme.error,
+              ),
+              onPressed: c.games.isEmpty ? null : () => showRemoveAllGamesDialog(context, c),
+              icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+              label: const Text('一鍵移除全部遊戲'),
             ),
           ],
         ),
@@ -1117,7 +1206,7 @@ class _HomeShellState extends State<HomeShell> {
                       color: Colors.blue.withValues(alpha: 0.10),
                     ),
                     child: Text(
-                      '目前同步資料夾：${c.settings.cloudSyncFolderPath}',
+                      '目前同步資料夾：${AppController.decodeAndroidTreeUri(c.settings.cloudSyncFolderPath)}',
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
@@ -1583,7 +1672,7 @@ class _HomeShellState extends State<HomeShell> {
                 onTap: () => showLicensePage(
                   context: context,
                   applicationName: s.t('app_name'),
-                  applicationVersion: kGooglePlayBuild ? '2.3.0 (Google Play)' : '2.3.0',
+                  applicationVersion: kGooglePlayBuild ? '2.4.0 (Google Play)' : '2.4.0',
                   applicationLegalese: '方案 B 永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
                 ),
               ),

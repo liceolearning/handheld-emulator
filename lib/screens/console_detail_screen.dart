@@ -117,9 +117,12 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                     children: [
                       Row(
                         children: [
-                          CircleAvatar(
-                            backgroundColor: sys.accentColor.withValues(alpha: 0.18),
-                            child: Icon(sys.icon, color: sys.accentColor),
+                          buildConsoleThumbnail(
+                            context,
+                            widget.controller,
+                            sys,
+                            size: 48,
+                            interactive: true,
                           ),
                           const SizedBox(width: 12),
                           Expanded(
@@ -176,13 +179,19 @@ class _ConsoleDetailScreenState extends State<ConsoleDetailScreen> {
                             label: Text('管理／下載全部核心 (${sys.availableCores.length})'),
                           ),
                           OutlinedButton.icon(
+                            onPressed: () =>
+                                showConsoleCoverDialog(context, widget.controller, sys),
+                            icon: const Icon(Icons.image_outlined, size: 18),
+                            label: const Text('下載／修改主機縮圖'),
+                          ),
+                          OutlinedButton.icon(
                             onPressed: () => showBatchWifiCoverDownloadDialog(
                               context,
                               widget.controller,
                               consoleId: sys.id,
                             ),
                             icon: const Icon(Icons.wifi_rounded, size: 18),
-                            label: const Text('Wi-Fi 一鍵下載縮圖'),
+                            label: const Text('Wi-Fi 一鍵下載遊戲縮圖'),
                           ),
                           OutlinedButton.icon(
                             onPressed: () {

@@ -1709,6 +1709,69 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
     }
   }
 
+  Future<void> _confirmRemoveAllCores() async {
+    final c = widget.controller;
+    final hasBundled = c.bundledCoresById.isNotEmpty;
+    var alsoDisableBundled = hasBundled;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          icon: Icon(
+            Icons.delete_sweep_rounded,
+            size: 32,
+            color: Theme.of(context).colorScheme.error,
+          ),
+          title: const Text('一鍵移除全部合規核心'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '確定要移除全部已下載／本機匯入的合規核心檔案（.so / .dll）嗎？\n'
+                '（不會影響您的遊戲 ROM 與遊戲存檔，日後隨時可再重新下載。）',
+              ),
+              if (hasBundled) ...[
+                const SizedBox(height: 10),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: alsoDisableBundled,
+                  onChanged: (v) => setDlgState(() => alsoDisableBundled = v ?? false),
+                  title: Text('同時停用 ${c.bundledCoresById.length} 個 APK 內建核心（之後可一鍵恢復）'),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(c.strings.t('cancel')),
+            ),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.delete_forever_rounded, size: 18),
+              label: const Text('確認全部移除'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+
+    final res = await c.removeAllCompliantCores(alsoDisableBundled: alsoDisableBundled);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message), duration: const Duration(seconds: 4)),
+      );
+    }
+  }
+
   Future<void> _pickBios() async {
     final files = await FilePicker.pickFiles(dialogTitle: '選擇主機 BIOS 檔案');
     if (files.isNotEmpty) {
@@ -1859,6 +1922,39 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
                                     : '全部標準合規核心皆已就緒',
                               ),
                             ),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Theme.of(context).colorScheme.error,
+                                ),
+                                onPressed: (installedCount > 0 ||
+                                        widget.controller.installedCoresById.isNotEmpty)
+                                    ? _confirmRemoveAllCores
+                                    : null,
+                                icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                                label: const Text('一鍵移除全部合規核心'),
+                              ),
+                              if (widget.controller.disabledBundledCoreIds.isNotEmpty)
+                                FilledButton.tonalIcon(
+                                  onPressed: () async {
+                                    await widget.controller.restoreBundledCores();
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(content: Text('已恢復全部 APK 內建核心')),
+                                      );
+                                    }
+                                  },
+                                  icon: const Icon(Icons.restore_rounded, size: 18),
+                                  label: Text(
+                                    '恢復 APK 內建核心 (${widget.controller.disabledBundledCoreIds.length})',
+                                  ),
+                                ),
+                            ],
                           ),
                         ],
                       ],

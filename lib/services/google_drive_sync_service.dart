@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -21,6 +22,50 @@ class CloudSaveEntry {
   final DateTime modifiedTime;
   final String? sha256;
   final int size;
+}
+
+class _ForegroundResumeWaiter with WidgetsBindingObserver {
+  Completer<void>? _resumedCompleter;
+
+  bool get isResumed {
+    try {
+      final state = WidgetsBinding.instance.lifecycleState;
+      return state == null || state == AppLifecycleState.resumed;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> waitForResumeOrDelay(Duration delay) async {
+    if (isResumed) {
+      await Future<void>.delayed(delay);
+      return;
+    }
+    _resumedCompleter = Completer<void>();
+    try {
+      WidgetsBinding.instance.addObserver(this);
+      await Future.any<void>([
+        _resumedCompleter!.future,
+        Future<void>.delayed(delay),
+      ]);
+    } catch (_) {
+      await Future<void>.delayed(delay);
+    } finally {
+      try {
+        WidgetsBinding.instance.removeObserver(this);
+      } catch (_) {}
+      _resumedCompleter = null;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _resumedCompleter != null &&
+        !_resumedCompleter!.isCompleted) {
+      _resumedCompleter!.complete();
+    }
+  }
 }
 
 /// Google Drive REST API v3 sync client strictly using the non-sensitive
@@ -80,11 +125,43 @@ class GoogleDriveSyncService {
     return base64UrlEncode(digest.bytes).replaceAll('=', '');
   }
 
+  /// Retries an HTTPS request when Android temporarily blocks background DNS/network
+  /// (`SocketException: Failed host lookup`) while switching back from the OAuth browser.
+  Future<http.Response> _retryNetworkCall(
+    Future<http.Response> Function() requestFn, {
+    int maxAttempts = 20,
+  }) async {
+    final waiter = _ForegroundResumeWaiter();
+    Object? lastError;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      // On Android, if app is still in background right after external browser callback,
+      // wait briefly for the user to switch back so DNS is unblocked.
+      if (Platform.isAndroid && !waiter.isResumed && attempt <= 12) {
+        await waiter.waitForResumeOrDelay(const Duration(seconds: 2));
+      }
+      try {
+        return await requestFn().timeout(const Duration(seconds: 12));
+      } on SocketException catch (e) {
+        lastError = e;
+      } on http.ClientException catch (e) {
+        lastError = e;
+      } on TimeoutException catch (e) {
+        lastError = e;
+      }
+      if (attempt < maxAttempts) {
+        await waiter.waitForResumeOrDelay(const Duration(milliseconds: 1500));
+      }
+    }
+    throw lastError ?? Exception('網路連線逾時，無法連上 Google 驗證伺服器');
+  }
+
   /// Launches Google OAuth 2.0 PKCE browser sign-in with local loopback redirect,
-  /// compatible with both Windows 11 desktop and Android devices.
+  /// compatible with both Windows 11 desktop and Android devices (including Samsung One UI
+  /// background network restrictions).
   Future<({bool ok, String message})> signInWithOAuth({
     required String clientId,
     String clientSecret = '',
+    Future<void> Function()? onAuthCodeReceived,
   }) async {
     if (clientId.trim().isEmpty) {
       return (
@@ -114,7 +191,19 @@ class GoogleDriveSyncService {
         'state': state,
       });
 
-      final launched = await launchUrl(authUrl, mode: LaunchMode.externalApplication);
+      // On Android, prefer inAppBrowserView (Chrome Custom Tabs) so the app stays
+      // active in foreground and Android never blocks background DNS lookup.
+      var launched = false;
+      if (Platform.isAndroid) {
+        try {
+          launched = await launchUrl(authUrl, mode: LaunchMode.inAppBrowserView);
+        } catch (_) {
+          launched = false;
+        }
+      }
+      if (!launched) {
+        launched = await launchUrl(authUrl, mode: LaunchMode.externalApplication);
+      }
       if (!launched) {
         await server.close();
         return (ok: false, message: '無法開啟瀏覽器進行 Google 授權登入。');
@@ -129,13 +218,19 @@ class GoogleDriveSyncService {
           req.response.headers.contentType = ContentType.html;
           if (err != null || code == null || retState != state) {
             req.response.write(
-              '<html><body style="font-family:sans-serif;padding:32px;"><h2>授權已取消或失敗</h2><p>您可以關閉此分頁並返回「掌機模擬器」。</p></body></html>',
+              '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+              '<body style="font-family:sans-serif;padding:32px;background:#111827;color:#f3f4f6;">'
+              '<h2>授權已取消或失敗</h2><p>您可以關閉此分頁並返回「掌機模擬器」。</p></body></html>',
             );
             await req.response.close();
             if (!completer.isCompleted) completer.complete(null);
           } else {
             req.response.write(
-              '<html><body style="font-family:sans-serif;padding:32px;"><h2>Google 雲端硬碟授權成功</h2><p>請返回「掌機模擬器」，系統已啟用本機＋雲端雙份存檔。</p></body></html>',
+              '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+              '<body style="font-family:sans-serif;padding:32px;background:#111827;color:#f3f4f6;">'
+              '<h2>已取得 Google 授權碼</h2>'
+              '<p>請立即返回「掌機模擬器」App，系統將在返回畫面後自動完成 Google 雲端硬碟登入驗證。</p>'
+              '</body></html>',
             );
             await req.response.close();
             if (!completer.isCompleted) completer.complete(code);
@@ -156,6 +251,16 @@ class GoogleDriveSyncService {
         return (ok: false, message: 'Google 登入逾時或已取消。');
       }
 
+      // Close Chrome Custom Tab if open & bring app to foreground before DNS lookup
+      if (Platform.isAndroid) {
+        try {
+          await closeInAppWebView();
+        } catch (_) {}
+        if (onAuthCodeReceived != null) {
+          await onAuthCodeReceived();
+        }
+      }
+
       final body = <String, String>{
         'code': code,
         'client_id': clientId.trim(),
@@ -167,9 +272,8 @@ class GoogleDriveSyncService {
         body['client_secret'] = clientSecret.trim();
       }
 
-      final tokenResp = await http.post(
-        Uri.https('oauth2.googleapis.com', '/token'),
-        body: body,
+      final tokenResp = await _retryNetworkCall(
+        () => http.post(Uri.https('oauth2.googleapis.com', '/token'), body: body),
       );
       if (tokenResp.statusCode != 200) {
         return (ok: false, message: 'Token 交換失敗 (${tokenResp.statusCode}): ${tokenResp.body}');
@@ -181,21 +285,33 @@ class GoogleDriveSyncService {
       final expiresIn = (data['expires_in'] as int?) ?? 3600;
       _expiresAt = DateTime.now().add(Duration(seconds: expiresIn - 60));
 
-      // Fetch user email
-      final infoResp = await http.get(
-        Uri.https('www.googleapis.com', '/oauth2/v2/userinfo'),
-        headers: {'Authorization': 'Bearer $_accessToken'},
-      );
-      if (infoResp.statusCode == 200) {
-        final info = jsonDecode(infoResp.body) as Map<String, dynamic>;
-        _userEmail = info['email'] as String?;
-      }
+      // Fetch user email (also resilient to transient DNS lag)
+      try {
+        final infoResp = await _retryNetworkCall(
+          () => http.get(
+            Uri.https('www.googleapis.com', '/oauth2/v2/userinfo'),
+            headers: {'Authorization': 'Bearer $_accessToken'},
+          ),
+          maxAttempts: 4,
+        );
+        if (infoResp.statusCode == 200) {
+          final info = jsonDecode(infoResp.body) as Map<String, dynamic>;
+          _userEmail = info['email'] as String?;
+        }
+      } catch (_) {}
 
       await _persistTokens();
       await ensureRootFolder();
       return (ok: true, message: '已連接 Google 雲端硬碟 (${_userEmail ?? "OK"})');
     } catch (e) {
       await server?.close();
+      final errStr = e.toString();
+      if (errStr.contains('Failed host lookup') || errStr.contains('SocketException')) {
+        return (
+          ok: false,
+          message: '無法連線至 Google 驗證伺服器（DNS 查詢失敗）。請確認手機已連網、關閉封鎖 Google 的 DNS/VPN，並在瀏覽器授權後立即切回「掌機模擬器」。\n詳細：$e',
+        );
+      }
       return (ok: false, message: 'Google 登入發生錯誤：$e');
     }
   }

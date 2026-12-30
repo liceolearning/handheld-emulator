@@ -532,4 +532,88 @@ void main() {
     expect(File(p.join(pulledRoot.path, 'RomPack', 'GBA', 'a.gba')).readAsBytesSync(), [1, 1, 1]);
     expect(File(p.join(pulledRoot.path, 'RomPack', 'GBA', 'b.gba')).readAsBytesSync(), [2, 2, 2]);
   });
+
+  test('v2.4.0 Win11 executable filter, bulk remove games & cores, console covers, and SAF decode',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v24_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await controller.initialize(overrideAppDataDir: tmpDir);
+
+    // 1. SAF /tree/ path decoding (matches Screenshot 1 fix)
+    expect(
+      AppController.decodeAndroidTreeUri('/tree/primary%3APonyEmu%2FSave'),
+      '/storage/emulated/0/PonyEmu/Save',
+    );
+
+    // 2. Win11 scan filter: non-game executables excluded, uncertain .exe/.com/.bat NEVER auto-added
+    final scanDir = Directory(p.join(tmpDir.path, 'win11_scan'))..createSync();
+    final redistDir = Directory(p.join(scanDir.path, '_CommonRedist'))..createSync();
+    File(p.join(scanDir.path, 'mario.gba')).writeAsBytesSync([1, 2, 3]);
+    File(p.join(scanDir.path, 'unins000.exe')).writeAsBytesSync([0x4D, 0x5A]);
+    File(p.join(scanDir.path, 'setup.exe')).writeAsBytesSync([0x4D, 0x5A]);
+    File(p.join(scanDir.path, 'build_win11.bat')).writeAsStringSync('@echo off');
+    File(p.join(scanDir.path, 'installer.msi')).writeAsBytesSync([1, 2]);
+    File(p.join(redistDir.path, 'dxsetup.exe')).writeAsBytesSync([0x4D, 0x5A]);
+    File(p.join(scanDir.path, 'MyAwesomeGame.exe')).writeAsBytesSync([0x4D, 0x5A, 0x90]);
+    File(p.join(scanDir.path, 'prince.com')).writeAsBytesSync([0xEB, 0x10]);
+
+    final scanRes = await controller.scanDirectoryDetailed(scanDir);
+    // Only mario.gba auto-imported; NO .exe/.com/.bat auto-imported!
+    expect(scanRes.added, 1);
+    expect(controller.games.length, 1);
+    expect(controller.games.first.consoleId, 'gba');
+    // 5 non-game files excluded (unins000, setup, build_win11, installer.msi, dxsetup)
+    expect(scanRes.skippedNonGames, 5);
+    // 2 surviving candidates awaiting explicit user confirmation (MyAwesomeGame.exe & prince.com)
+    expect(scanRes.pendingExecutables.length, 2);
+    expect(
+      scanRes.pendingExecutables.map((e) => p.basename(e.file.path)).toSet(),
+      {'MyAwesomeGame.exe', 'prince.com'},
+    );
+
+    // Confirming ONLY prince.com imports strictly that 1 game
+    final confirmedOnly = scanRes.pendingExecutables
+        .where((e) => p.basename(e.file.path) == 'prince.com')
+        .toList();
+    final confirmedCount = await controller.importConfirmedExecutables(confirmedOnly);
+    expect(confirmedCount, 1);
+    expect(controller.games.length, 2);
+
+    // 3. One-tap Remove ALL Games
+    final rmGames = await controller.removeAllGames(deleteRomFiles: false);
+    expect(rmGames.removedGames, 2);
+    expect(controller.games, isEmpty);
+
+    // 4. One-tap Remove ALL Compliant Cores (downloaded + bundled) and restore bundled
+    final fakeCore = File(p.join(tmpDir.path, 'mgba_libretro.dll'))..writeAsBytesSync([1, 2, 3]);
+    await controller.importCoreFileForId('mgba_libretro', fakeCore);
+    controller.bundledCoresById['snes9x_libretro'] = 'libcore_snes9x_libretro.so';
+    expect(controller.isCoreInstalled('mgba_libretro'), isTrue);
+    expect(controller.isCoreInstalled('snes9x_libretro'), isTrue);
+
+    final rmCores = await controller.removeAllCompliantCores(alsoDisableBundled: true);
+    expect(rmCores.removedDownloaded, greaterThanOrEqualTo(1));
+    expect(rmCores.disabledBundled, 1);
+    expect(controller.isCoreInstalled('mgba_libretro'), isFalse);
+    expect(controller.isCoreInstalled('snes9x_libretro'), isFalse);
+
+    await controller.restoreBundledCores();
+    expect(controller.isCoreInstalled('snes9x_libretro'), isTrue);
+
+    // 5. ALL consoles have official online thumbnail URLs & support custom local thumbnail + reset
+    for (final sys in ConsoleCatalog.all) {
+      final url = AppController.officialConsoleCoverUrl(sys.id);
+      expect(url.startsWith('https://raw.githubusercontent.com/libretro/retroarch-assets/'), isTrue);
+    }
+    final localConsoleImg = File(p.join(tmpDir.path, 'gba_icon.png'))
+      ..writeAsBytesSync([0x89, 0x50, 0x4E, 0x47]);
+    final setConsoleRes = await controller.setConsoleCoverFromLocalFile('gba', localConsoleImg);
+    expect(setConsoleRes.ok, isTrue);
+    expect(controller.getConsoleCoverFile('gba'), isNotNull);
+    await controller.clearConsoleCover('gba');
+    expect(controller.getConsoleCoverFile('gba'), isNull);
+  });
 }

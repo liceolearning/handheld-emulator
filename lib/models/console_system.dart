@@ -1058,11 +1058,86 @@ class ConsoleCatalog {
     );
   }
 
+  /// Executable / script extensions that must NEVER be blindly auto-imported during folder scans
+  /// on Windows 11 / Android — only confirmed real games may be added.
+  static const Set<String> uncertainExecutableExts = {'exe', 'com', 'bat', 'msi', 'lnk'};
+
+  static final RegExp _excludedExeNamePattern = RegExp(
+    r'^(unins\d*|uninstall.*|setup.*|install.*|update.*|updater.*|patch.*|hotfix.*|'
+    r'vc_?redist.*|dxsetup.*|directx.*|dotnet.*|ndp\d*.*|redist.*|prereq.*|ue4prereq.*|'
+    r'oalinst.*|physx.*|mono.*|crash.*|bugreport.*|report.*|helper.*|service.*|daemon.*|'
+    r'agent.*|config.*|settings.*|build_.*|clean.*|backup.*|sync.*|check.*|verify.*|'
+    r'diag.*|debug.*|test.*|cmd|powershell|pwsh|regedit|taskmgr|explorer|notepad|calc|'
+    r'handheld_emulator|retroarch|flutter|dart|cmake|msbuild|python\d*|pip\d*|node|npm|'
+    r'git.*|7z.*|winrar.*|unrar.*|unzip.*|curl|wget|adb|fastboot|ffmpeg|ffprobe|'
+    r'steam.*|epic.*|origin.*|uplay.*|battle\.net.*|easyanticheat.*|battleye.*|'
+    r'wine.*|box64.*|winlator.*|autorun|readme)$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _excludedFolderSegmentPattern = RegExp(
+    r'^(windows|system32|syswow64|programdata|appdata|redist|_commonredist|commonredist|'
+    r'directx|vcredist|dotnet|support|prerequisites|installers?|cache|temp|tmp|logs?|'
+    r'crash(pad|dumps?|reports?)?|node_modules|\.git|build|dist_win11|flutter|sdk|drivers?|'
+    r'tools?|utils?|utilities|__redist|redistributables?)$',
+    caseSensitive: false,
+  );
+
+  /// Returns true when [filePath] is clearly a non-game installer, updater, system utility,
+  /// runtime redistributable, build script, or unsupported shortcut/installer (.msi/.lnk).
+  static bool isExcludedNonGameExecutable(String filePath) {
+    final normalized = filePath.replaceAll('\\', '/');
+    final segments = normalized.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty) return true;
+
+    final fileName = segments.last;
+    final dotIdx = fileName.lastIndexOf('.');
+    final ext = dotIdx >= 0 ? fileName.substring(dotIdx + 1).toLowerCase() : '';
+    final stem = dotIdx >= 0 ? fileName.substring(0, dotIdx).toLowerCase() : fileName.toLowerCase();
+
+    // Never auto-scan .msi installers or .lnk shortcuts
+    if (ext == 'msi' || ext == 'lnk') return true;
+    if (stem.isEmpty || _excludedExeNamePattern.hasMatch(stem)) return true;
+
+    // Exclude files inside obvious system / redistributable / build / temp folders
+    for (var i = 0; i < segments.length - 1; i++) {
+      if (_excludedFolderSegmentPattern.hasMatch(segments[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns the candidate console (`dos` or `pc_win`) for a `.exe` / `.com` / `.bat` file
+  /// that passed the non-game exclusion filter and awaits explicit user confirmation.
+  /// Returns null if the file is excluded as a non-game or not a Windows/DOS executable.
+  static String? detectConfirmableExecutableConsole(String ext, String filePath) {
+    final clean = ext.toLowerCase().replaceFirst('.', '').trim();
+    if (clean != 'exe' && clean != 'com' && clean != 'bat') return null;
+    if (isExcludedNonGameExecutable(filePath)) return null;
+    if (clean == 'com') return 'dos';
+    final lowerPath = filePath.toLowerCase();
+    if (RegExp(r'(^|[/\\_ -])(dos|dosbox|msdos)([/\\_ -]|$)').hasMatch(lowerPath)) {
+      return 'dos';
+    }
+    return 'pc_win';
+  }
+
   /// Detects matching console system by file extension, optionally using the file/parent
   /// folder path to accurately disambiguate shared archive/disc extensions (.iso/.chd/.bin/.zip).
-  static ConsoleSystem? detectByExtension(String ext, {String? filePath}) {
+  /// When [allowUncertainExecutables] is false (used by folder scans), `.exe`/`.com`/`.bat`/`.msi`/`.lnk`
+  /// are NOT auto-matched so non-game files are never silently imported.
+  static ConsoleSystem? detectByExtension(
+    String ext, {
+    String? filePath,
+    bool allowUncertainExecutables = true,
+  }) {
     final clean = ext.toLowerCase().replaceFirst('.', '').trim();
     if (clean.isEmpty) return null;
+
+    if (!allowUncertainExecutables && uncertainExecutableExts.contains(clean)) {
+      return null;
+    }
 
     // 1. Disambiguate shared container/disc extensions using folder/file path hints
     const sharedExts = {'zip', '7z', 'iso', 'chd', 'bin', 'cue', 'img', 'pbp', 'rom', 'dsk'};

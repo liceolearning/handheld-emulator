@@ -1,7 +1,7 @@
 name: handheld_emulator
 description: "掌機模擬器 - 無廣告跨平台遊戲模擬器（Android 手機／平板／Windows 11），支援本機與 Google 雲端硬碟雙份存檔同步。"
 publish_to: 'none'
-version: 2.3.0+11
+version: 2.4.0+12
 
 environment:
   sdk: ^3.14.0

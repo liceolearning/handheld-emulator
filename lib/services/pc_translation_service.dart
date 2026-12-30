@@ -115,6 +115,14 @@ class PcTranslationService {
     return false;
   }
 
+  /// Best-effort brings the Android activity back to foreground after browser OAuth redirect.
+  Future<void> bringAppToForeground() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('bringToFront');
+    } catch (_) {}
+  }
+
   /// Discovers 16KB-aligned Libretro cores bundled inside the signed Android APK/AAB
   /// (used by Google Play Store builds with zero runtime binary downloading).
   Future<Map<String, String>> discoverBundledAndroidCores() async {

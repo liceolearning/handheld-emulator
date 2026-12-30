@@ -1254,3 +1254,585 @@ Future<void> showBatchWifiCoverDownloadDialog(
     ),
   );
 }
+
+/// Renders a console system thumbnail (local cached image -> network URL -> styled icon fallback).
+/// Supports tapping directly to download/edit the console thumbnail when [interactive] is true.
+Widget buildConsoleThumbnail(
+  BuildContext context,
+  AppController controller,
+  ConsoleSystem sys, {
+  double size = 44,
+  bool interactive = false,
+}) {
+  final localFile = controller.getConsoleCoverFile(sys.id);
+  final netUrl = controller.consoleCoverUrls[sys.id];
+  final hasNet = netUrl != null && netUrl.isNotEmpty;
+
+  Widget fallback() => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: sys.accentColor.withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(size * 0.24),
+          border: Border.all(color: sys.accentColor.withValues(alpha: 0.35)),
+        ),
+        child: Icon(sys.icon, color: sys.accentColor, size: size * 0.54),
+      );
+
+  Widget inner;
+  if (localFile != null) {
+    inner = ClipRRect(
+      borderRadius: BorderRadius.circular(size * 0.24),
+      child: Container(
+        width: size,
+        height: size,
+        color: sys.accentColor.withValues(alpha: 0.10),
+        child: Image.file(
+          localFile,
+          width: size,
+          height: size,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => fallback(),
+        ),
+      ),
+    );
+  } else if (hasNet) {
+    inner = ClipRRect(
+      borderRadius: BorderRadius.circular(size * 0.24),
+      child: Container(
+        width: size,
+        height: size,
+        color: sys.accentColor.withValues(alpha: 0.10),
+        child: Image.network(
+          netUrl,
+          width: size,
+          height: size,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => fallback(),
+        ),
+      ),
+    );
+  } else {
+    inner = fallback();
+  }
+
+  if (!interactive) return inner;
+  return Tooltip(
+    message: '點擊下載或修改「${sys.shortName}」主機縮圖',
+    child: InkWell(
+      borderRadius: BorderRadius.circular(size * 0.24),
+      onTap: () => showConsoleCoverDialog(context, controller, sys),
+      child: inner,
+    ),
+  );
+}
+
+/// Dialog for downloading (online), pasting URL, picking local image, or resetting
+/// a console system's thumbnail (available for ALL consoles).
+Future<void> showConsoleCoverDialog(
+  BuildContext context,
+  AppController controller,
+  ConsoleSystem sys,
+) async {
+  final urlCtrl = TextEditingController(
+    text: controller.consoleCoverUrls[sys.id] ?? AppController.officialConsoleCoverUrl(sys.id),
+  );
+  var busy = false;
+  String? statusMsg;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) => AlertDialog(
+        title: Text('設定主機縮圖 · ${sys.shortName}', maxLines: 1, overflow: TextOverflow.ellipsis),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: buildConsoleThumbnail(ctx, controller, sys, size: 96, interactive: false),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          setDlgState(() {
+                            busy = true;
+                            statusMsg = '正在從網路下載官方主機縮圖...';
+                          });
+                          final res = await controller.downloadConsoleCoverOnline(sys.id);
+                          if (!ctx.mounted) return;
+                          setDlgState(() {
+                            busy = false;
+                            statusMsg = res.message;
+                          });
+                        },
+                  icon: const Icon(Icons.cloud_download_rounded, size: 18),
+                  label: const Text('網路一鍵下載此主機官方縮圖'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          await showBatchConsoleCoverDownloadDialog(ctx, controller);
+                          if (ctx.mounted) setDlgState(() {});
+                        },
+                  icon: const Icon(Icons.wifi_rounded, size: 18),
+                  label: const Text('連上 Wi-Fi 一鍵下載全部主機縮圖'),
+                ),
+              ),
+              const Divider(height: 22),
+              const Text(
+                '自訂網路圖片網址 (URL)',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: '主機圖片網址 (https://...)',
+                  hintText: '支援 PNG / JPG / WebP',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.tonalIcon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          setDlgState(() {
+                            busy = true;
+                            statusMsg = '正在下載並套用自訂網址縮圖...';
+                          });
+                          final res = await controller.setConsoleCoverFromUrl(
+                            sys.id,
+                            urlCtrl.text.trim(),
+                          );
+                          if (!ctx.mounted) return;
+                          setDlgState(() {
+                            busy = false;
+                            statusMsg = res.message;
+                          });
+                        },
+                  icon: const Icon(Icons.link_rounded, size: 18),
+                  label: const Text('套用網路網址縮圖'),
+                ),
+              ),
+              const Divider(height: 22),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final picked = await FilePicker.pickFiles(
+                              type: FileType.image,
+                              dialogTitle: '選擇「${sys.shortName}」主機圖片',
+                            );
+                            if (picked.isEmpty || picked.first.path == null) return;
+                            setDlgState(() => busy = true);
+                            final res = await controller.setConsoleCoverFromLocalFile(
+                              sys.id,
+                              File(picked.first.path!),
+                            );
+                            if (!ctx.mounted) return;
+                            setDlgState(() {
+                              busy = false;
+                              statusMsg = res.message;
+                            });
+                          },
+                    icon: const Icon(Icons.photo_library_rounded, size: 18),
+                    label: const Text('選擇本機圖片'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            await controller.clearConsoleCover(sys.id);
+                            if (!ctx.mounted) return;
+                            setDlgState(() => statusMsg = '已恢復「${sys.shortName}」預設圖示');
+                          },
+                    icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                    label: const Text('恢復預設圖示'),
+                  ),
+                ],
+              ),
+              if (busy) ...[
+                const SizedBox(height: 10),
+                const LinearProgressIndicator(),
+              ],
+              if (statusMsg != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  statusMsg!,
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(ctx).colorScheme.primary,
+                      ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(controller.strings.t('close')),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// One-tap Wi-Fi batch downloader for ALL console thumbnails in ConsoleCatalog.
+Future<void> showBatchConsoleCoverDownloadDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  var onWifi = await controller.isWifiConnected();
+  if (!context.mounted) return;
+  var forceAll = false;
+  var running = false;
+  var cancelRequested = false;
+  var done = 0;
+  var total = 0;
+  var currentName = '';
+  String? summary;
+
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) {
+        final missingCount = ConsoleCatalog.all
+            .where((s) => controller.getConsoleCoverFile(s.id) == null)
+            .length;
+
+        Future<void> startBatch({required bool ignoreWifiCheck}) async {
+          setDlgState(() {
+            running = true;
+            cancelRequested = false;
+            done = 0;
+            total = 0;
+            currentName = '準備下載全部主機官方縮圖...';
+            summary = null;
+          });
+          final res = await controller.downloadAllConsoleCoversOnWifi(
+            forceAll: forceAll,
+            ignoreWifiCheck: ignoreWifiCheck,
+            shouldCancel: () => cancelRequested,
+            onProgress: (d, t, name) {
+              if (!ctx.mounted) return;
+              setDlgState(() {
+                done = d;
+                total = t;
+                currentName = name;
+              });
+            },
+          );
+          if (!ctx.mounted) return;
+          final wifiNow = await controller.isWifiConnected();
+          if (!ctx.mounted) return;
+          setDlgState(() {
+            running = false;
+            onWifi = wifiNow;
+            summary = res.message;
+          });
+        }
+
+        return AlertDialog(
+          icon: Icon(
+            onWifi ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+            size: 32,
+            color: onWifi ? Colors.green : Colors.orange,
+          ),
+          title: const Text('網路一鍵下載全部主機縮圖'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  onWifi
+                      ? '已連上 Wi-Fi／區域網路，可一鍵為全部 ${ConsoleCatalog.all.length} 台主機下載官方縮圖。'
+                      : '目前未偵測到 Wi-Fi 連線（建議連上 Wi-Fi 後下載以節省行動數據）。',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                    color: onWifi ? Colors.green : Colors.orange,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text('尚未下載縮圖主機數：$missingCount / ${ConsoleCatalog.all.length} 台'),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: forceAll,
+                  onChanged: running ? null : (v) => setDlgState(() => forceAll = v ?? false),
+                  title: const Text('覆蓋重抓已存在的主機縮圖'),
+                ),
+                if (running) ...[
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: total > 0 ? done / total : null),
+                  const SizedBox(height: 6),
+                  Text(
+                    total > 0 ? '進度：$done / $total · $currentName' : currentName,
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ],
+                if (summary != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    summary!,
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(ctx).colorScheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            if (running)
+              OutlinedButton.icon(
+                onPressed: () => setDlgState(() => cancelRequested = true),
+                icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                label: const Text('停止下載'),
+              )
+            else ...[
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(controller.strings.t('close')),
+              ),
+              if (!onWifi)
+                OutlinedButton(
+                  onPressed: () => startBatch(ignoreWifiCheck: true),
+                  child: const Text('仍強制下載'),
+                ),
+              FilledButton.icon(
+                onPressed: () => startBatch(ignoreWifiCheck: false),
+                icon: const Icon(Icons.cloud_download_rounded, size: 18),
+                label: const Text('連上 Wi-Fi 一鍵下載'),
+              ),
+            ],
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// Interactive confirmation dialog shown after scanning folders containing `.exe` / `.com` / `.bat`.
+/// All entries start UNCHECKED by default so uncertain or non-game files are NEVER added accidentally.
+Future<int> showConfirmExecutablesDialog(
+  BuildContext context,
+  AppController controller,
+  List<PendingExecutableCandidate> candidates,
+) async {
+  if (candidates.isEmpty) return 0;
+  final selectedIndices = <int>{}; // Default: NONE checked; user confirms real games only!
+
+  final confirmed = await showDialog<List<PendingExecutableCandidate>>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) => AlertDialog(
+        icon: const Icon(Icons.verified_outlined, size: 30, color: Color(0xFF0EA5E9)),
+        title: Text('確認要加入的遊戲執行檔（共 ${candidates.length} 個候選）'),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '系統已自動排除常見安裝程式、解除安裝程式、系統工具與非遊戲執行檔。\n'
+                '下方 .exe / .com / .bat 預設皆「不勾選」，請僅勾選您確認是遊戲的主程式（不確定請勿勾選）：',
+                style: TextStyle(fontSize: 12.5, height: 1.4),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  TextButton(
+                    onPressed: () => setDlgState(() {
+                      selectedIndices
+                        ..clear()
+                        ..addAll(List.generate(candidates.length, (i) => i));
+                    }),
+                    child: const Text('全選'),
+                  ),
+                  TextButton(
+                    onPressed: () => setDlgState(() => selectedIndices.clear()),
+                    child: const Text('全部取消'),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '已確認：${selectedIndices.length} 個',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                ],
+              ),
+              const Divider(height: 8),
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 320),
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: candidates.length,
+                    itemBuilder: (_, idx) {
+                      final item = candidates[idx];
+                      final checked = selectedIndices.contains(idx);
+                      final kb = item.sizeBytes < 1048576
+                          ? '${(item.sizeBytes / 1024).toStringAsFixed(1)} KB'
+                          : '${(item.sizeBytes / 1048576).toStringAsFixed(1)} MB';
+                      final tag = item.consoleId == 'dos' ? 'DOS' : 'Win11 PC';
+                      return CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: checked,
+                        onChanged: (v) {
+                          setDlgState(() {
+                            if (v == true) {
+                              selectedIndices.add(idx);
+                            } else {
+                              selectedIndices.remove(idx);
+                            }
+                          });
+                        },
+                        title: Text(
+                          p.basename(item.file.path),
+                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                        ),
+                        subtitle: Text(
+                          '[$tag · $kb] ${item.relativePath}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, const <PendingExecutableCandidate>[]),
+            child: const Text('全部略過（不加入）'),
+          ),
+          FilledButton.icon(
+            onPressed: selectedIndices.isEmpty
+                ? null
+                : () {
+                    final picked = selectedIndices.map((i) => candidates[i]).toList();
+                    Navigator.pop(ctx, picked);
+                  },
+            icon: const Icon(Icons.check_rounded, size: 18),
+            label: Text('加入已確認的 ${selectedIndices.length} 款遊戲'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  if (confirmed == null || confirmed.isEmpty) return 0;
+  return controller.importConfirmedExecutables(confirmed);
+}
+
+/// One-tap confirmation dialog to remove ALL games (both Android & Windows 11).
+Future<void> showRemoveAllGamesDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  if (controller.games.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('目前「我的遊戲」清單中沒有任何遊戲')),
+    );
+    return;
+  }
+  final total = controller.games.length;
+  var deleteRomFiles = false;
+  var deleteLocalSaves = false;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) => AlertDialog(
+        icon: Icon(
+          Icons.delete_sweep_rounded,
+          size: 32,
+          color: Theme.of(context).colorScheme.error,
+        ),
+        title: Text('一鍵移除全部遊戲（共 $total 款）'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('確定要一次清空清單中的全部遊戲嗎？'),
+            const SizedBox(height: 10),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: deleteRomFiles,
+              onChanged: (v) => setDlgState(() => deleteRomFiles = v ?? false),
+              title: const Text('同時刪除本機 ROM 實體檔案（不可復原）'),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: deleteLocalSaves,
+              onChanged: (v) => setDlgState(() => deleteLocalSaves = v ?? false),
+              title: const Text('同時刪除本機遊戲存檔（Google 雲端硬碟備份保留）'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(controller.strings.t('cancel')),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () async {
+              final res = await controller.removeAllGames(
+                deleteRomFiles: deleteRomFiles,
+                deleteLocalSaves: deleteLocalSaves,
+              );
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      '已一鍵移除全部 ${res.removedGames} 款遊戲'
+                      '${res.deletedRomFiles > 0 ? "（同時刪除 ${res.deletedRomFiles} 個 ROM 檔）" : ""}',
+                    ),
+                  ),
+                );
+              }
+            },
+            icon: const Icon(Icons.delete_forever_rounded, size: 18),
+            label: const Text('確認全部移除'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
