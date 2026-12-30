@@ -1,0 +1,425 @@
+import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:handheld_emulator/l10n/app_strings.dart';
+import 'package:handheld_emulator/main.dart';
+import 'package:handheld_emulator/models/console_system.dart';
+import 'package:handheld_emulator/models/emulator_models.dart';
+import 'package:handheld_emulator/services/app_controller.dart';
+import 'package:handheld_emulator/services/core_download_service.dart';
+import 'package:handheld_emulator/services/free_games_service.dart';
+import 'package:handheld_emulator/services/lan_transfer_service.dart';
+import 'package:handheld_emulator/services/netplay_service.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('v1.x–v2.0.0 core features, 5 languages (incl. Korean), and compliance checks',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v11_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await tester.runAsync(() => controller.initialize(overrideAppDataDir: tmpDir));
+
+    await tester.pumpWidget(HandheldEmulatorApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. Default title, theme & 5 languages (incl. Korean)
+    expect(find.text('掌機模擬器'), findsWidgets);
+    await tester.runAsync(() => controller.setThemeMode(ThemeMode.light));
+    await tester.pumpAndSettle();
+    expect(controller.settings.themeMode, ThemeMode.light);
+
+    await tester.runAsync(() => controller.setLanguage(AppLanguage.zhCN));
+    await tester.pumpAndSettle();
+    expect(find.text('掌机模拟器'), findsWidgets);
+
+    await tester.runAsync(() => controller.setLanguage(AppLanguage.en));
+    await tester.pumpAndSettle();
+    expect(find.text('Handheld Emulator'), findsWidgets);
+
+    await tester.runAsync(() => controller.setLanguage(AppLanguage.ja));
+    await tester.pumpAndSettle();
+    expect(find.text('携帯ゲーム機エミュレータ'), findsWidgets);
+
+    await tester.runAsync(() => controller.setLanguage(AppLanguage.ko));
+    await tester.pumpAndSettle();
+    expect(find.text('휴대용 에뮬레이터'), findsWidgets);
+
+    await tester.runAsync(() => controller.setLanguage(AppLanguage.zhTW));
+    await tester.pumpAndSettle();
+
+    // 2. Option B verified RetroArch catalog, Non-commercial badges, and blocked core enforcement
+    final gbaUrl = CoreDownloadService.buildOfficialUrl(ConsoleCatalog.byId('gba'));
+    expect(gbaUrl, isNotNull);
+    expect(gbaUrl, contains('mgba_libretro'));
+    expect(ConsoleCatalog.allUniqueDownloadableCores.length, greaterThanOrEqualTo(55));
+    expect(ConsoleCatalog.byId('tic80').isFreeOpenPlatform, isTrue);
+    expect(ConsoleCatalog.byId('game2048').defaultCore.supportsNoGame, isTrue);
+    expect(ConsoleCatalog.byId('anarch').defaultCore.supportsNoGame, isTrue);
+
+    // Non-commercial badge check (Option B)
+    expect(ConsoleCatalog.byId('snes').coreById('snes9x_libretro').isNonCommercial, isTrue);
+    expect(ConsoleCatalog.byId('arcade').coreById('fbneo_libretro').isNonCommercial, isTrue);
+    expect(ConsoleCatalog.byId('md').coreById('genesis_plus_gx_libretro').isNonCommercial, isTrue);
+    expect(ConsoleCatalog.byId('gba').coreById('mgba_libretro').isNonCommercial, isFalse);
+
+    // Fixed NDS cores & N64 software core present; failed 6s cross-test cores blocked & removed
+    expect(ConsoleCatalog.byId('nds').availableCores.map((c) => c.id),
+        containsAll(['melondsds_libretro', 'melonds_libretro', 'desmume_libretro']));
+    expect(ConsoleCatalog.byId('n64').defaultCore.id, 'parallel_n64_libretro');
+    for (final blocked in [
+      'desmume2015_libretro',
+      'dolphin_libretro',
+      'citra_libretro',
+      'ppsspp_libretro',
+      'pcsx2_libretro',
+      'play_libretro',
+      'mesen_libretro',
+      'mesen-s_libretro',
+    ]) {
+      expect(CoreDownloadService.isCoreBlocked(blocked), isTrue);
+      final fakeSpec = CoreSpec(
+        id: blocked,
+        displayName: blocked,
+        license: 'GPL',
+        sizeHint: '1 MB',
+      );
+      expect(CoreDownloadService.buildOfficialCoreUrl(fakeSpec), isNull);
+    }
+
+    // 3. Auto orientation default & switching
+    expect(controller.settings.orientationMode, ScreenOrientationMode.autoSensor);
+    await tester.runAsync(() => controller.setOrientationMode(ScreenOrientationMode.landscapeOnly));
+    expect(controller.settings.orientationMode, ScreenOrientationMode.landscapeOnly);
+    await tester.runAsync(() => controller.setOrientationMode(ScreenOrientationMode.autoSensor));
+
+    // 4. Import ROM, rename display name, set/reset compliant core, diagnose missing core
+    final sampleRom = File(p.join(tmpDir.path, 'sample.gba'))..writeAsBytesSync([0x01, 0x02, 0x03]);
+    final game = (await tester.runAsync(
+      () => controller.importRomFile(sampleRom, forcedConsoleId: 'gba'),
+    ))!;
+
+    await tester.runAsync(() => controller.renameGame(game, '我的自訂 GBA 名稱'));
+    expect(game.title, '我的自訂 GBA 名稱');
+
+    // Bind alternative compliant core before launch, then reset (long-press action)
+    await tester.runAsync(() => controller.setGameCoreSelection(
+          game,
+          coreId: 'vba_next_libretro',
+          skipCorePicker: true,
+        ));
+    expect(controller.resolveSelectedCoreSpec(game).id, 'vba_next_libretro');
+    expect(game.skipCorePicker, isTrue);
+
+    await tester.runAsync(() => controller.resetGameCoreSelection(game));
+    expect(game.selectedCoreId, isNull);
+    expect(game.skipCorePicker, isFalse);
+    expect(controller.resolveSelectedCoreSpec(game).id, 'mgba_libretro');
+
+    // Missing core diagnosis must clearly state missing core
+    final diagMissingCore = controller.diagnoseGame(game);
+    expect(diagMissingCore.missingRom, isFalse);
+    expect(diagMissingCore.missingCore, isTrue);
+    expect(diagMissingCore.reasons.any((r) => r.contains('無合規核心')), isTrue);
+
+    // Simulate Google Play AAB bundled core registration & verify resolution
+    controller.bundledCoresById['mgba_libretro'] = 'libcore_mgba_libretro.so';
+    expect(controller.isBundledCore('mgba_libretro'), isTrue);
+    expect(controller.isCoreInstalled('mgba_libretro'), isTrue);
+    expect(controller.resolveCorePathForGame(game), 'libcore_mgba_libretro.so');
+    controller.bundledCoresById.remove('mgba_libretro');
+
+    // 5. Global vs Per-Game Control Mapping Profiles + Key/Mouse Targets + Single/Turbo
+    final globalCustom = controller.globalControlProfile.copy();
+    globalCustom.actionToKeyId['a'] = LogicalKeyboardKey.keyK.keyId;
+    globalCustom.turboActions.add('a'); // Turbo (連發)
+    globalCustom.outputTargets['b'] = const GamepadOutputTarget.mouse('left');
+    await tester.runAsync(() => controller.saveGlobalControlProfile(globalCustom));
+
+    final resolvedGlobal = controller.resolveControlProfile(game.romHash);
+    expect(resolvedGlobal.actionToKeyId['a'], LogicalKeyboardKey.keyK.keyId);
+    expect(resolvedGlobal.isTurbo('a'), isTrue);
+    expect(resolvedGlobal.isTurbo('b'), isFalse); // Single (單發)
+    expect(resolvedGlobal.targetForAction('b').type, ButtonOutputTargetType.mouse);
+    expect(resolvedGlobal.targetForAction('b').mouseAction, 'left');
+
+    final perGame = controller.getGameControlProfileOrDefault(game.romHash)
+      ..useCustomOverride = true;
+    perGame.actionToKeyId['a'] = LogicalKeyboardKey.space.keyId;
+    perGame.outputTargets['a'] = const GamepadOutputTarget.keyboard(13); // Enter
+    await tester.runAsync(() => controller.saveGameControlProfile(game.romHash, perGame));
+    expect(controller.resolveControlProfile(game.romHash).actionToKeyId['a'], LogicalKeyboardKey.space.keyId);
+    expect(controller.resolveControlProfile(game.romHash).targetForAction('a').type, ButtonOutputTargetType.keyboard);
+    expect(controller.resolveControlProfile(game.romHash).targetForAction('a').retroKeyCode, 13);
+
+    // 6. Quick Save Slot 99 local + SHA-256 verification + Mirror Folder Auto Dual-Copy
+    final mirrorDir = Directory(p.join(tmpDir.path, 'cloud_mirror'))..createSync(recursive: true);
+    await tester.runAsync(() => controller.setCloudSyncFolder(mirrorDir.path));
+    final rec = (await tester.runAsync(() => controller.saveDualCopy(
+          game: game,
+          slotIndex: SaveSlotRecord.quickSlot,
+          stateBytes: Uint8List.fromList([9, 8, 7, 6]),
+        )))!;
+    expect(rec.slotFileName, 'quick.state');
+    expect(File(rec.localPath).existsSync(), isTrue);
+    final mirroredFile = File(p.join(mirrorDir.path, 'gba', game.romHash, 'quick.state'));
+    expect(mirroredFile.existsSync(), isTrue);
+    expect(mirroredFile.readAsBytesSync(), [9, 8, 7, 6]);
+    expect(rec.syncStatus, SyncStatus.synced);
+
+    // 7. Zero-OAuth ZIP Export -> Clear -> Import Restore Roundtrip
+    final zipBytes = (await tester.runAsync(() => controller.exportAllSavesToZipBytes()))!;
+    expect(zipBytes.isNotEmpty, isTrue);
+    final zipFile = File(p.join(tmpDir.path, 'backup.zip'))..writeAsBytesSync(zipBytes);
+
+    // Clear local saves & metadata to simulate restoring onto a new device
+    File(rec.localPath).deleteSync();
+    controller.saveSlots.clear();
+    expect(File(rec.localPath).existsSync(), isFalse);
+    expect(controller.saveSlots, isEmpty);
+
+    final restoreRes = (await tester.runAsync(() => controller.importSavesFromZipFile(zipFile)))!;
+    expect(restoreRes.importedFiles, greaterThanOrEqualTo(1));
+    expect(File(rec.localPath).existsSync(), isTrue);
+    expect(File(rec.localPath).readAsBytesSync(), [9, 8, 7, 6]);
+    expect(controller.saveSlots.length, 1);
+    expect(controller.saveSlots.first.slotIndex, SaveSlotRecord.quickSlot);
+
+    // 7b. Delete local save slot & verify physical file + record removed
+    final deletedSave = (await tester.runAsync(() => controller.deleteSaveSlot(controller.saveSlots.first)))!;
+    expect(deletedSave, isTrue);
+    expect(File(rec.localPath).existsSync(), isFalse);
+    expect(controller.saveSlots, isEmpty);
+
+    // 8. One-tap client_secret.json import for simplified Google Drive OAuth
+    final oauthJson = File(p.join(tmpDir.path, 'client_secret.json'))
+      ..writeAsStringSync(
+        '{"installed":{"client_id":"12345.apps.googleusercontent.com","client_secret":"sec_abc"}}',
+      );
+    final oauthRes = (await tester.runAsync(() => controller.importGoogleOAuthJsonFile(oauthJson)))!;
+    expect(oauthRes.ok, isTrue);
+    expect(controller.settings.oauthClientId, '12345.apps.googleusercontent.com');
+    expect(controller.settings.oauthClientSecret, 'sec_abc');
+
+    // 9. PC Translation Layer (pc_win) compliant Wine+Box64+DXVK cores, URLs & diagnostics
+    final pcSys = ConsoleCatalog.byId('pc_win');
+    expect(pcSys.isPcTranslationLayer, isTrue);
+    expect(pcSys.supportsOnlineCoreDownload, isTrue);
+    expect(pcSys.availableCores.length, 3);
+    final wineCore = pcSys.coreById('wine_box64_dxvk');
+    final cmodCore = pcSys.coreById('wine_box64_dxvk_cmod');
+    final dxvkCore = pcSys.coreById('dxvk_vulkan_layer');
+    expect(CoreDownloadService.buildOfficialCoreUrl(wineCore), contains('Winlator_11.3.apk'));
+    expect(CoreDownloadService.buildOfficialCoreUrl(cmodCore), contains('Winlator-Cmod-v13.1.1.apk'));
+    expect(CoreDownloadService.buildOfficialCoreUrl(dxvkCore), contains('dxvk-3.2.1.tar.gz'));
+    expect(wineCore.isApkInstallerCore, isTrue);
+    expect(dxvkCore.isTarGzCore, isTrue);
+
+    final pcExe = File(p.join(tmpDir.path, 'demo_game.exe'))..writeAsBytesSync([0x4D, 0x5A, 0x90]);
+    final pcGame = (await tester.runAsync(
+      () => controller.importRomFile(pcExe, forcedConsoleId: 'pc_win'),
+    ))!;
+    final pcDiag = controller.diagnoseGame(pcGame);
+    expect(pcDiag.missingRom, isFalse);
+    expect(pcDiag.missingCore, isFalse);
+    expect(pcDiag.canRunNative, isTrue);
+
+    controller.pcConfig.dxWrapper = 'VKD3D-Proton';
+    controller.pcConfig.resolution = '1920x1080';
+    await tester.runAsync(() => controller.updatePcConfig(controller.pcConfig));
+    expect(controller.pcConfig.dxWrapper, 'VKD3D-Proton');
+    expect(controller.pcConfig.resolution, '1920x1080');
+
+    // 10. Android SAF custom ROMs folder decoding & persistence (must NEVER jump back to default!)
+    const safUri = 'content://com.android.externalstorage.documents/tree/primary%3AGames%2FMyROMs';
+    expect(AppController.decodeAndroidTreeUri(safUri), '/storage/emulated/0/Games/MyROMs');
+    await tester.runAsync(() => controller.setCustomRomsDirectory(safUri));
+    expect(controller.displayRomsDirPath, '/storage/emulated/0/Games/MyROMs');
+    expect(controller.settings.customRomsTreeUri, safUri);
+
+    // Custom filesystem ROMs folder + Recursive subfolder scan + Most recently launched sorting
+    final customRomsFolder = Directory(p.join(tmpDir.path, 'my_custom_roms'))..createSync(recursive: true);
+    await tester.runAsync(() => controller.setCustomRomsDirectory(customRomsFolder.path));
+    expect(controller.romsDir.path, customRomsFolder.path);
+
+    final scanRoot = Directory(p.join(tmpDir.path, 'scan_tree'));
+    final nestedGbaDir = Directory(p.join(scanRoot.path, 'lvl1', 'lvl2'))..createSync(recursive: true);
+    final nestedPs1Dir = Directory(p.join(scanRoot.path, 'PS1'))..createSync(recursive: true);
+    File(p.join(nestedGbaDir.path, 'nested_hero.gba')).writeAsBytesSync([11, 22, 33, 44]);
+    File(p.join(nestedPs1Dir.path, 'classic_ps1.chd')).writeAsBytesSync([55, 66, 77, 88]);
+    File(p.join(nestedGbaDir.path, 'readme.txt')).writeAsStringSync('ignore me');
+
+    final scanRes = (await tester.runAsync(() => controller.scanDirectoryDetailed(scanRoot)))!;
+    expect(scanRes.scannedFiles, 3);
+    expect(scanRes.added, 2);
+    final nestedGbaGame = controller.games.firstWhere((g) => g.title == 'nested_hero');
+    final nestedPs1Game = controller.games.firstWhere((g) => g.title == 'classic_ps1');
+    expect(nestedGbaGame.consoleId, 'gba');
+    expect(nestedPs1Game.consoleId, 'ps1');
+    expect(nestedGbaGame.romPath, p.join(nestedGbaDir.path, 'nested_hero.gba'));
+
+    final copiedRom = File(p.join(tmpDir.path, 'copied_test.gba'))..writeAsBytesSync([99, 98, 97]);
+    final copiedGame = (await tester.runAsync(
+      () => controller.importRomFile(copiedRom, forcedConsoleId: 'gba', copyToRomsDir: true),
+    ))!;
+    expect(copiedGame.romPath, startsWith(customRomsFolder.path));
+
+    // Mark game launched and verify sortedGamesByRecent puts it at the very top
+    await tester.runAsync(() => controller.markGameLaunched(nestedPs1Game));
+    expect(controller.sortedGamesByRecent.first.id, nestedPs1Game.id);
+
+    // 11. Free Copyright-Free Games catalog verification (18 verified items + formatted size)
+    expect(FreeGamesCatalog.all.length, 18);
+    expect(FreeGamesCatalog.totalBytes, greaterThan(10 * 1024 * 1024));
+    expect(FreeGamesCatalog.formatBytes(1536), contains('KB'));
+    expect(FreeGamesCatalog.formatBytes(5 * 1024 * 1024), contains('MB'));
+
+    // Delete game + physical ROM file & verify ROM deletion + missing ROM diagnosis
+    final storedRomPath = game.romPath;
+    expect(File(storedRomPath).existsSync(), isTrue);
+    await tester.runAsync(() => controller.deleteGame(game, deleteRomFile: true));
+    expect(File(storedRomPath).existsSync(), isFalse);
+    expect(controller.games.any((g) => g.id == game.id), isFalse);
+
+    final diagMissingRom = controller.diagnoseGame(game);
+    expect(diagMissingRom.missingRom, isTrue);
+    expect(diagMissingRom.reasons.any((r) => r.contains('無 ROM 檔案')), isTrue);
+  });
+
+  test('v2.0.0 NetplayService LAN/IP Host + Client loopback handshake & joypad mask relay', () async {
+    final host = NetplayService();
+    final client = NetplayService();
+    addTearDown(() async {
+      await client.disconnect();
+      await host.disconnect();
+    });
+
+    const testPort = 55449;
+    final hostRes = await host.startHost(
+      nickname: 'A57-1P',
+      room: '測試對戰房',
+      gameTitle: 'Celeste Classic',
+      consoleId: 'gba',
+      port: testPort,
+    );
+    expect(hostRes.ok, isTrue);
+    expect(host.role, NetplayRole.host);
+    expect(host.assignedPort, 0);
+
+    final joinRes = await client.joinRoom(
+      host: '127.0.0.1',
+      port: testPort,
+      nickname: 'C71-2P',
+    );
+    expect(joinRes.ok, isTrue);
+    expect(client.role, NetplayRole.client);
+
+    // Wait briefly for welcome handshake over loopback
+    for (var i = 0; i < 20 && client.assignedPort != 1; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    expect(client.assignedPort, 1);
+    expect(host.peers.length, 2);
+
+    // Relay 2P joypad mask -> Host & 1P joypad mask -> Client
+    client.sendLocalInputMask(0x0005);
+    host.sendLocalInputMask(0x000A);
+    for (var i = 0; i < 20 && (host.remoteJoypadMasks[1] != 0x0005 || client.remoteJoypadMasks[0] != 0x000A); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    expect(host.remoteJoypadMasks[1], 0x0005);
+    expect(client.remoteJoypadMasks[0], 0x000A);
+  });
+
+  test('v2.2.0 bidirectional LanTransferService (push, browse, pull) & per-game cover thumbnails',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = Directory.systemTemp.createTempSync('he_test_v22_');
+    addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+    final controller = AppController();
+    await controller.initialize(overrideAppDataDir: tmpDir);
+
+    // 1. Per-game custom thumbnail local file set, JSON roundtrip, and clear
+    final romFile = File(p.join(tmpDir.path, 'cover_demo.gba'))..writeAsBytesSync([1, 2, 3, 4]);
+    final game = await controller.importRomFile(romFile, forcedConsoleId: 'gba');
+    final imgFile = File(p.join(tmpDir.path, 'boxart.png'))
+      ..writeAsBytesSync([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    final setRes = await controller.setGameCoverFromLocalFile(game, imgFile);
+    expect(setRes.ok, isTrue);
+    expect(game.coverPath, isNotNull);
+    expect(File(game.coverPath!).existsSync(), isTrue);
+
+    final serialized = GameEntry.fromJson(game.toJson());
+    expect(serialized.coverPath, game.coverPath);
+
+    await controller.clearGameCover(game);
+    expect(game.coverPath, isNull);
+    expect(game.coverUrl, isNull);
+
+    // 2. Bidirectional Wi-Fi LAN Transfer (PC <-> Phone loopback push, list, pull)
+    final prevHttpOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+    final serverDir = Directory(p.join(tmpDir.path, 'peer_server'))..createSync();
+    final peerRoms = Directory(p.join(serverDir.path, 'roms'))..createSync();
+    final peerBios = Directory(p.join(serverDir.path, 'bios'))..createSync();
+    final peerCores = Directory(p.join(serverDir.path, 'cores'))..createSync();
+    final peerSaves = Directory(p.join(serverDir.path, 'saves'))..createSync();
+    final pulledDir = Directory(p.join(tmpDir.path, 'pulled'))..createSync();
+
+    final serverLan = LanTransferService();
+    final clientLan = LanTransferService();
+    addTearDown(() async {
+      await serverLan.stop();
+      clientLan.stopDiscovery();
+    });
+
+    File? receivedFile;
+    const testPort = 18099;
+    final url = await serverLan.start(
+      romsDir: peerRoms,
+      biosDir: peerBios,
+      coresDir: peerCores,
+      savesDir: peerSaves,
+      port: testPort,
+      onFileReceived: (_, f) => receivedFile = f,
+    );
+    expect(url, isNotNull);
+
+    // Push ROM from client -> server
+    final sendRes = await clientLan.sendFileToPeer(
+      baseUrl: 'http://127.0.0.1:$testPort',
+      targetType: 'rom',
+      file: romFile,
+    );
+    expect(sendRes.ok, isTrue);
+    expect(receivedFile, isNotNull);
+    expect(receivedFile!.readAsBytesSync(), [1, 2, 3, 4]);
+
+    // Browse files on server -> Pull file back from server -> client
+    final listRes = await clientLan.fetchPeerFiles(
+      baseUrl: 'http://127.0.0.1:$testPort',
+      targetType: 'rom',
+    );
+    expect(listRes.ok, isTrue);
+    expect(listRes.files.any((f) => f.name == 'cover_demo.gba'), isTrue);
+
+    final targetRemote = listRes.files.firstWhere((f) => f.name == 'cover_demo.gba');
+    final pullRes = await clientLan.pullFileFromPeer(
+      baseUrl: 'http://127.0.0.1:$testPort',
+      remoteFile: targetRemote,
+      destDir: pulledDir,
+    );
+    expect(pullRes.ok, isTrue);
+    expect(pullRes.file!.readAsBytesSync(), [1, 2, 3, 4]);
+  });
+}

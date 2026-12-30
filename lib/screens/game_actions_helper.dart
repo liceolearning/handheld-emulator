@@ -1,0 +1,925 @@
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+
+import '../models/console_system.dart';
+import '../models/emulator_models.dart';
+import '../services/app_controller.dart';
+import '../services/core_download_service.dart';
+import 'game_play_screen.dart';
+import 'pc_translation_screen.dart';
+
+Widget buildGameStatusBadge(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) {
+  final sys = ConsoleCatalog.byId(game.consoleId);
+  final diag = controller.diagnoseGame(game);
+  final s = controller.strings;
+  final (label, color) = diag.missingRom
+      ? (s.t('status_missing_rom'), Colors.red)
+      : sys.isPcTranslationLayer
+          ? (Platform.isWindows ? 'Win11 原生' : 'PC 轉譯層', const Color(0xFF0EA5E9))
+          : diag.missingCore
+              ? (s.t('status_missing_core'), Colors.orange)
+              : (s.t('status_ready'), Colors.green);
+
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.16),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Text(
+      label,
+      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: color),
+    ),
+  );
+}
+
+/// Shows the Pre-Launch Compliant Core Picker & Diagnostics sheet before launching a ROM.
+/// If [forcePicker] is false and the game has `skipCorePicker == true` with valid ROM & Core,
+/// it launches directly into GamePlayScreen.
+/// For PC Translation Layer games (`pc_win`), launches directly via Windows native or Android Wine+Box64 bridge.
+Future<void> launchGameWithDiagnostics(
+  BuildContext context,
+  AppController controller,
+  GameEntry game, {
+  bool forcePicker = false,
+}) async {
+  final sys = ConsoleCatalog.byId(game.consoleId);
+  if (sys.isPcTranslationLayer) {
+    await controller.markGameLaunched(game);
+    final res = await controller.pcTranslationService.launchPcGame(
+      game: game,
+      config: controller.pcConfig,
+    );
+    if (!context.mounted) return;
+    if (res.ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res.message), duration: const Duration(seconds: 4)),
+      );
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.window_rounded, size: 32, color: Color(0xFF0EA5E9)),
+        title: const Text('PC 轉譯層啟動提示'),
+        content: Text(res.message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(controller.strings.t('close')),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => PcTranslationScreen(controller: controller),
+                ),
+              );
+            },
+            icon: const Icon(Icons.settings_applications_rounded, size: 18),
+            label: const Text('前往 PC 轉譯層設定'),
+          ),
+        ],
+      ),
+    );
+    return;
+  }
+
+  final diag = controller.diagnoseGame(game);
+  if (!forcePicker && game.skipCorePicker && !diag.hasBlockingIssue) {
+    if (!context.mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GamePlayScreen(controller: controller, game: game),
+      ),
+    );
+    return;
+  }
+
+  if (!context.mounted) return;
+  await showPreLaunchCorePickerSheet(context, controller, game);
+}
+
+/// Pre-launch bottom sheet allowing the user to pick/download/import ANY compliant
+/// core for this ROM before starting, and displaying exact diagnostic causes if missing.
+Future<void> showPreLaunchCorePickerSheet(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  final sys = ConsoleCatalog.byId(game.consoleId);
+  var chosenCoreId = controller.resolveSelectedCoreSpec(game).id;
+  var skipNextTime = game.skipCorePicker;
+  final dlProgress = <String, double>{};
+  final dlStatus = <String, String>{};
+
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setSheetState) {
+        final selectedSpec = sys.coreById(chosenCoreId);
+        final selectedInstalled = controller.isCoreInstalled(selectedSpec.id) ||
+            (game.customCorePath != null && File(game.customCorePath!).existsSync());
+        final romMissing = !selectedSpec.supportsNoGame &&
+            (!File(game.romPath).existsSync() || File(game.romPath).lengthSync() == 0);
+
+        return SafeArea(
+          child: DraggableScrollableSheet(
+            initialChildSize: 0.78,
+            minChildSize: 0.5,
+            maxChildSize: 0.94,
+            expand: false,
+            builder: (_, scrollCtrl) => ListView(
+              controller: scrollCtrl,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+              children: [
+                Row(
+                  children: [
+                    CircleAvatar(
+                      backgroundColor: sys.accentColor.withValues(alpha: 0.18),
+                      child: Icon(sys.icon, color: sys.accentColor),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            game.title,
+                            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                          ),
+                          Text(
+                            '${sys.shortName} · 啟動前合規核心設定（長按遊戲 ROM 可重置）',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+
+                // Clear diagnostic banner when ROM or Core is missing
+                if (romMissing)
+                  Card(
+                    color: Theme.of(context).colorScheme.errorContainer.withValues(alpha: 0.55),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '問題原因：找不到遊戲 ROM 檔案',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '路徑：${game.romPath}\n原檔案可能已被刪除或移動，請重新匯入 ROM 後再啟動。',
+                            style: const TextStyle(fontSize: 12, height: 1.4),
+                          ),
+                          const SizedBox(height: 8),
+                          FilledButton.tonalIcon(
+                            onPressed: () async {
+                              final files = await FilePicker.pickFiles();
+                              if (files.isNotEmpty && files.first.path != null) {
+                                await controller.importRomFile(
+                                  File(files.first.path!),
+                                  forcedConsoleId: game.consoleId,
+                                );
+                                setSheetState(() {});
+                              }
+                            },
+                            icon: const Icon(Icons.folder_open_rounded, size: 16),
+                            label: const Text('重新匯入 ROM'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                if (!selectedInstalled)
+                  Card(
+                    color: Colors.orange.withValues(alpha: 0.14),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        '尚未安裝目前選取的合規核心（${selectedSpec.displayName}）。\n'
+                        '請直接在下方點「下載」，或切換成其他已安裝核心，亦可匯入本機 .so／.dll 核心檔。',
+                        style: const TextStyle(fontSize: 12.5, height: 1.4),
+                      ),
+                    ),
+                  ),
+
+                if (sys.requiresBios)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6, bottom: 4),
+                    child: Text(
+                      'BIOS 提醒：${sys.biosHints.join("、")}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+
+                const SizedBox(height: 10),
+                Text(
+                  '選擇此遊戲的合規開源核心（共 ${sys.availableCores.length} 個可用）',
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                ),
+                const SizedBox(height: 8),
+
+                ...sys.availableCores.map((core) {
+                  final installed = controller.isCoreInstalled(core.id);
+                  final isSelected = chosenCoreId == core.id && game.customCorePath == null;
+                  final prog = dlProgress[core.id];
+                  final st = dlStatus[core.id];
+
+                  return Card(
+                    shape: isSelected
+                        ? RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            side: BorderSide(color: sys.accentColor, width: 2),
+                          )
+                        : null,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () {
+                        setSheetState(() {
+                          chosenCoreId = core.id;
+                          game.customCorePath = null;
+                        });
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  isSelected
+                                      ? Icons.radio_button_checked_rounded
+                                      : Icons.radio_button_unchecked_rounded,
+                                  color: isSelected ? sys.accentColor : null,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        core.displayName,
+                                        style: const TextStyle(fontWeight: FontWeight.bold),
+                                      ),
+                                      Text(
+                                        '${core.id} · 授權：${core.license}${core.isNonCommercial ? "（Non-commercial 非商業限定）" : ""} · ${core.sizeHint}',
+                                        style: Theme.of(context).textTheme.bodySmall,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: installed
+                                        ? Colors.green.withValues(alpha: 0.16)
+                                        : Colors.orange.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    installed ? '已安裝' : '未下載',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      color: installed ? Colors.green : Colors.orange,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (prog != null) ...[
+                              const SizedBox(height: 8),
+                              LinearProgressIndicator(value: prog),
+                              const SizedBox(height: 4),
+                              Text(st ?? '', style: Theme.of(context).textTheme.bodySmall),
+                            ],
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                if (!kGooglePlayBuild && core.supportsOnlineDownload)
+                                  FilledButton.tonalIcon(
+                                    onPressed: prog != null
+                                        ? null
+                                        : () async {
+                                            setSheetState(() {
+                                              chosenCoreId = core.id;
+                                              dlProgress[core.id] = 0.05;
+                                              dlStatus[core.id] = '連線中...';
+                                            });
+                                            final res =
+                                                await controller.downloadOfficialCoreSpec(
+                                              core,
+                                              onProgress: (v, msg) {
+                                                setSheetState(() {
+                                                  dlProgress[core.id] = v;
+                                                  dlStatus[core.id] = msg;
+                                                });
+                                              },
+                                            );
+                                            setSheetState(() {
+                                              dlProgress.remove(core.id);
+                                              dlStatus.remove(core.id);
+                                            });
+                                            if (ctx.mounted) {
+                                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                                SnackBar(content: Text(res.message)),
+                                              );
+                                            }
+                                          },
+                                    icon: const Icon(Icons.download_rounded, size: 16),
+                                    label: Text(installed ? '重新下載' : '手動下載核心'),
+                                  ),
+                                if (!kGooglePlayBuild)
+                                  OutlinedButton.icon(
+                                    onPressed: () async {
+                                      final files = await FilePicker.pickFiles(
+                                        dialogTitle: '匯入 ${core.displayName} (.so / .dll)',
+                                      );
+                                      if (files.isNotEmpty && files.first.path != null) {
+                                        await controller.importCoreFileForId(
+                                          core.id,
+                                          File(files.first.path!),
+                                        );
+                                        setSheetState(() => chosenCoreId = core.id);
+                                      }
+                                    },
+                                    icon: const Icon(Icons.folder_open_rounded, size: 16),
+                                    label: const Text('本機匯入'),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+
+                if (game.customCorePath != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '目前綁定自訂核心檔案：${p.basename(game.customCorePath!)}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: skipNextTime,
+                  onChanged: (v) => setSheetState(() => skipNextTime = v ?? false),
+                  title: const Text('下次啟動直接套用此核心（不再詢問）'),
+                  subtitle: const Text('之後若想更換核心，長按遊戲 ROM 即可重置。'),
+                ),
+
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: (!romMissing && selectedInstalled)
+                            ? () async {
+                                await controller.setGameCoreSelection(
+                                  game,
+                                  coreId: chosenCoreId,
+                                  skipCorePicker: skipNextTime,
+                                );
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        GamePlayScreen(controller: controller, game: game),
+                                  ),
+                                );
+                              }
+                            : null,
+                        icon: const Icon(Icons.play_arrow_rounded),
+                        label: Text('使用 ${selectedSpec.displayName.split("（").first} 啟動'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () async {
+                        await controller.resetGameCoreSelection(game);
+                        setSheetState(() {
+                          chosenCoreId = sys.defaultCore.id;
+                          skipNextTime = false;
+                        });
+                        if (ctx.mounted) {
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            SnackBar(content: Text('【${game.title}】合規核心已重置為預設值')),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                      label: const Text('重置核心'),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => GamePlayScreen(
+                              controller: controller,
+                              game: game,
+                              allowDemoFallback: true,
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('僅預覽測試畫面'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+/// Long-press handler on any Game ROM card to reset its bound compliant core.
+Future<void> showResetGameCoreDialog(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  HapticFeedback.mediumImpact();
+  final sys = ConsoleCatalog.byId(game.consoleId);
+  final currentSpec = controller.resolveSelectedCoreSpec(game);
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: const Icon(Icons.restart_alt_rounded, size: 32),
+      title: const Text('重置遊戲合規核心'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('遊戲：${game.title}（${sys.shortName}）',
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Text('目前設定核心：${game.customCorePath != null ? p.basename(game.customCorePath!) : currentSpec.displayName}'),
+          Text('預設推薦核心：${sys.defaultCore.displayName}'),
+          const SizedBox(height: 10),
+          const Text(
+            '重置後將清除此遊戲的個別核心綁定與略過詢問狀態，恢復為預設合規核心（不會影響遊戲存檔）。',
+            style: TextStyle(fontSize: 12.5, height: 1.4),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(controller.strings.t('cancel')),
+        ),
+        OutlinedButton(
+          onPressed: () async {
+            await controller.resetGameCoreSelection(game);
+            if (!ctx.mounted) return;
+            Navigator.pop(ctx);
+            await showPreLaunchCorePickerSheet(context, controller, game);
+          },
+          child: const Text('重置並重新選擇'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            await controller.resetGameCoreSelection(game);
+            if (ctx.mounted) {
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('【${game.title}】合規核心已重置為 ${sys.defaultCore.displayName}')),
+              );
+            }
+          },
+          child: const Text('確認重置'),
+        ),
+      ],
+    ),
+  );
+}
+
+Future<void> showRenameGameDialog(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  final s = controller.strings;
+  final ctrl = TextEditingController(text: game.title);
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(s.t('rename_game')),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '新顯示名稱'),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            '僅修改清單與存檔顯示名稱，不會影響本機 ROM 與 Google 雲端硬碟存檔關聯。',
+            style: TextStyle(fontSize: 12),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: Text(s.t('cancel')),
+        ),
+        FilledButton(
+          onPressed: () async {
+            if (ctrl.text.trim().isNotEmpty) {
+              await controller.renameGame(game, ctrl.text);
+            }
+            if (ctx.mounted) Navigator.pop(ctx);
+          },
+          child: Text(s.t('save')),
+        ),
+      ],
+    ),
+  );
+}
+
+Future<void> showDeleteGameDialog(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  final s = controller.strings;
+  var deleteRomFile = true;
+  var deleteLocalSaves = false;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDialogState) => AlertDialog(
+        title: Text(s.t('delete_game')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('確定要刪除「${game.title}」嗎？'),
+            const SizedBox(height: 12),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: deleteRomFile,
+              onChanged: (v) => setDialogState(() => deleteRomFile = v ?? false),
+              title: Text(s.t('delete_rom_option')),
+              subtitle: Text(
+                game.romPath,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11),
+              ),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              value: deleteLocalSaves,
+              onChanged: (v) => setDialogState(() => deleteLocalSaves = v ?? false),
+              title: const Text('同時刪除本機存檔（雲端硬碟備份保留）'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(s.t('cancel')),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () async {
+              await controller.deleteGame(
+                game,
+                deleteRomFile: deleteRomFile,
+                deleteLocalSaves: deleteLocalSaves,
+              );
+              if (ctx.mounted) {
+                Navigator.pop(ctx);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      deleteRomFile
+                          ? '已刪除「${game.title}」及本機 ROM 檔案'
+                          : '已從清單移除「${game.title}」',
+                    ),
+                  ),
+                );
+              }
+            },
+            child: Text(s.t('confirm')),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// Renders a 54x54 rounded game cover thumbnail on the left side of each game card.
+/// Supports local custom/cached cover image, network cover URL, and console icon fallback.
+/// Tapping the thumbnail directly opens [showGameCoverDialog] to fetch or change the cover.
+Widget buildGameThumbnail(
+  BuildContext context,
+  AppController controller,
+  GameEntry game, {
+  double size = 54,
+  bool interactive = true,
+}) {
+  final sys = ConsoleCatalog.byId(game.consoleId);
+  final localPath = game.coverPath;
+  final hasLocal = localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
+  final netUrl = game.coverUrl;
+  final hasNet = netUrl != null && netUrl.isNotEmpty;
+
+  Widget fallbackIcon() => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: sys.accentColor.withValues(alpha: 0.18),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: sys.accentColor.withValues(alpha: 0.35)),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Icon(sys.icon, color: sys.accentColor, size: size * 0.48),
+            if (interactive)
+              Positioned(
+                right: 3,
+                bottom: 3,
+                child: Container(
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Icon(Icons.photo_camera_outlined, size: 11, color: Colors.white70),
+                ),
+              ),
+          ],
+        ),
+      );
+
+  Widget inner;
+  if (hasLocal) {
+    inner = ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Image.file(
+        File(localPath),
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => fallbackIcon(),
+      ),
+    );
+  } else if (hasNet) {
+    inner = ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Image.network(
+        netUrl,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => fallbackIcon(),
+      ),
+    );
+  } else {
+    inner = fallbackIcon();
+  }
+
+  if (!interactive) return inner;
+  return Tooltip(
+    message: '點擊設定或更換遊戲縮圖（支援網路抓取／網址／本機圖片）',
+    child: InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => showGameCoverDialog(context, controller, game),
+      child: inner,
+    ),
+  );
+}
+
+/// Interactive dialog allowing users to set a game's left-side thumbnail via:
+/// 1. One-tap auto-fetch from official Libretro Thumbnails online database
+/// 2. Direct network image URL
+/// 3. Local image file from phone gallery or Windows PC
+/// 4. Reset to default console icon
+Future<void> showGameCoverDialog(
+  BuildContext context,
+  AppController controller,
+  GameEntry game,
+) async {
+  final queryCtrl = TextEditingController(text: game.title);
+  final urlCtrl = TextEditingController(text: game.coverUrl ?? '');
+  var busy = false;
+  String? statusMsg;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlgState) => AlertDialog(
+        title: Text('設定遊戲縮圖 · ${game.title}', maxLines: 1, overflow: TextOverflow.ellipsis),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: buildGameThumbnail(ctx, controller, game, size: 120, interactive: false),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                '方式一：網路自動抓取官方遊戲封面（Libretro Thumbnails）',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: queryCtrl,
+                decoration: const InputDecoration(
+                  labelText: '搜尋遊戲英文／官方名稱',
+                  hintText: '例：Super Mario World / Pokemon Emerald',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          setDlgState(() {
+                            busy = true;
+                            statusMsg = '正在從網路搜尋遊戲封面...';
+                          });
+                          final res = await controller.autoFetchGameCoverFromLibretro(
+                            game,
+                            customQuery: queryCtrl.text.trim(),
+                          );
+                          if (!ctx.mounted) return;
+                          setDlgState(() {
+                            busy = false;
+                            statusMsg = res.message;
+                          });
+                        },
+                  icon: const Icon(Icons.travel_explore_rounded, size: 18),
+                  label: const Text('網路自動讀取封面縮圖'),
+                ),
+              ),
+              const Divider(height: 22),
+              const Text(
+                '方式二：貼上任意網路圖片網址 (URL)',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: '圖片網址 (https://...)',
+                  hintText: '支援 PNG / JPG / WebP 圖片連結',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.tonalIcon(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          setDlgState(() {
+                            busy = true;
+                            statusMsg = '正在下載並套用網路圖片...';
+                          });
+                          final res = await controller.setGameCoverFromUrl(
+                            game,
+                            urlCtrl.text.trim(),
+                          );
+                          if (!ctx.mounted) return;
+                          setDlgState(() {
+                            busy = false;
+                            statusMsg = res.message;
+                          });
+                        },
+                  icon: const Icon(Icons.link_rounded, size: 18),
+                  label: const Text('從網址套用縮圖'),
+                ),
+              ),
+              const Divider(height: 22),
+              const Text(
+                '方式三：從手機相簿／電腦選取自訂圖片',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final picked = await FilePicker.pickFiles(
+                              type: FileType.image,
+                              dialogTitle: '選擇遊戲封面圖片 (PNG / JPG / WebP)',
+                            );
+                            if (picked.isEmpty || picked.first.path == null) return;
+                            setDlgState(() => busy = true);
+                            final res = await controller.setGameCoverFromLocalFile(
+                              game,
+                              File(picked.first.path!),
+                            );
+                            if (!ctx.mounted) return;
+                            setDlgState(() {
+                              busy = false;
+                              statusMsg = res.message;
+                            });
+                          },
+                    icon: const Icon(Icons.photo_library_rounded, size: 18),
+                    label: const Text('選擇本機圖片'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            await controller.clearGameCover(game);
+                            if (!ctx.mounted) return;
+                            setDlgState(() => statusMsg = '已恢復預設主機圖示');
+                          },
+                    icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                    label: const Text('清除縮圖'),
+                  ),
+                ],
+              ),
+              if (busy) ...[
+                const SizedBox(height: 10),
+                const LinearProgressIndicator(),
+              ],
+              if (statusMsg != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  statusMsg!,
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(ctx).colorScheme.primary,
+                      ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(controller.strings.t('close')),
+          ),
+        ],
+      ),
+    ),
+  );
+}

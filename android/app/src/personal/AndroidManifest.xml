@@ -1,0 +1,27 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Personal sideload flavor only: allows in-app installation of downloaded open-source PC translation layer APKs -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <application>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+    <queries>
+        <!-- Open-source Android PC translation layers (Winlator / Box64+Wine / Termux) -->
+        <package android:name="com.winlator"/>
+        <package android:name="com.winlator.cmod"/>
+        <package android:name="com.winlator.glibc"/>
+        <package android:name="com.winlator.frost"/>
+        <package android:name="com.winlator.debug"/>
+        <package android:name="com.termux"/>
+        <package android:name="ru.playsoftware.j2meloader"/>
+    </queries>
+</manifest>

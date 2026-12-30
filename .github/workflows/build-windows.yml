@@ -1,0 +1,40 @@
+name: Build Windows 11 x64 Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop & get packages
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+
+      - name: Build Windows 11 x64 Release (EXE + libretro_host.dll)
+        run: flutter build windows --release
+
+      - name: Package portable Win11 ZIP
+        shell: pwsh
+        run: |
+          Copy-Item "README.zh-TW.md" -Destination "build\windows\x64\runner\Release\" -Force
+          Copy-Item "README.md" -Destination "build\windows\x64\runner\Release\" -Force
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.2.0-win11-x64.zip" -Force
+
+      - name: Upload Windows 11 Portable Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: handheld-emu-v2.2.0-win11-x64
+          path: handheld-emu-v2.2.0-win11-x64.zip
