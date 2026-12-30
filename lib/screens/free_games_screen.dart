@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/console_system.dart';
@@ -30,37 +31,55 @@ class _FreeGamesStoreScreenState extends State<FreeGamesStoreScreen> {
     for (final g in widget.controller.games) {
       if (g.consoleId == spec.consoleId &&
           (g.romPath.toLowerCase().endsWith(targetName) || g.title == spec.title)) {
-        return g;
+        final f = File(g.romPath);
+        if (f.existsSync() && f.lengthSync() > 0) {
+          return g;
+        }
       }
     }
     return null;
   }
 
-  Future<bool> _installOne(FreeGameSpec spec, {bool showSnack = true}) async {
-    if (_progress.containsKey(spec.id)) return false;
+  Future<({bool ok, String message})> _installOne(
+    FreeGameSpec spec, {
+    bool showSnack = true,
+  }) async {
+    if (_progress.containsKey(spec.id)) {
+      return (ok: false, message: '此遊戲正在下載中...');
+    }
     setState(() {
       _progress[spec.id] = 0.02;
       _status[spec.id] = '準備下載...';
     });
-    final res = await widget.controller.downloadAndInstallFreeGame(
-      spec,
-      onProgress: (p, msg) {
-        if (!mounted) return;
-        setState(() {
-          _progress[spec.id] = p;
-          _status[spec.id] = msg;
-        });
-      },
-    );
-    if (!mounted) return res.ok;
+    ({bool ok, GameEntry? game, String message}) res;
+    try {
+      res = await widget.controller.downloadAndInstallFreeGame(
+        spec,
+        onProgress: (p, msg) {
+          if (!mounted) return;
+          setState(() {
+            _progress[spec.id] = p;
+            _status[spec.id] = msg;
+          });
+        },
+      );
+    } catch (e) {
+      res = (ok: false, game: null, message: '下載安裝發生例外：$e');
+    }
+    if (!mounted) return (ok: res.ok, message: res.message);
     setState(() {
       _progress.remove(spec.id);
       _status.remove(spec.id);
     });
     if (showSnack) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.message)));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res.message),
+          duration: Duration(seconds: res.ok ? 4 : 6),
+        ),
+      );
     }
-    return res.ok;
+    return (ok: res.ok, message: res.message);
   }
 
   Future<void> _installAllMissing() async {
@@ -82,11 +101,18 @@ class _FreeGamesStoreScreenState extends State<FreeGamesStoreScreen> {
     });
 
     var okCount = 0;
+    var failCount = 0;
+    String? firstFailReason;
     for (final spec in missing) {
       if (_batchCancel || !mounted) break;
       setState(() => _batchLabel = '${spec.title} (${spec.sizeLabel})');
-      final ok = await _installOne(spec, showSnack: false);
-      if (ok) okCount++;
+      final res = await _installOne(spec, showSnack: false);
+      if (res.ok) {
+        okCount++;
+      } else {
+        failCount++;
+        firstFailReason ??= '${spec.title}：${res.message}';
+      }
       if (!mounted) break;
       setState(() => _batchDone++);
     }
@@ -98,13 +124,15 @@ class _FreeGamesStoreScreenState extends State<FreeGamesStoreScreen> {
       _batchCancel = false;
       _batchLabel = '';
     });
+    final summary = canceled
+        ? '已停止一鍵下載（成功 $okCount 款${failCount > 0 ? '，失敗 $failCount 款' : ''}）'
+        : failCount == 0
+            ? '一鍵安裝完成！共新增 $okCount 款免費無版權遊戲至「我的遊戲」'
+            : '一鍵安裝結束：成功 $okCount 款、失敗 $failCount 款（$firstFailReason）';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          canceled
-              ? '已停止一鍵下載（已完成安裝 $okCount 款免費遊戲）'
-              : '一鍵安裝完成！共新增 $okCount 款免費無版權遊戲至「我的遊戲」',
-        ),
+        content: Text(summary),
+        duration: Duration(seconds: failCount > 0 ? 6 : 4),
       ),
     );
   }

@@ -131,155 +131,206 @@ class CoreDownloadService {
       );
     }
 
-    final client = http.Client();
-    try {
-      final sourceLabel = core.directDownloadUrl != null
-          ? '正在連線至官方 GitHub 開源伺服器...'
-          : '正在連線至官方 Libretro Buildbot...';
-      onProgress?.call(0.03, sourceLabel);
-      final req = http.Request('GET', Uri.parse(url))
-        ..headers['User-Agent'] = 'HandheldEmulator/1.5';
-      final response = await client.send(req);
+    const maxAttempts = 3;
+    const timeout = Duration(seconds: 35);
+    Object? lastError;
 
-      if (response.statusCode != 200) {
-        return CoreDownloadResult(
-          ok: false,
-          message: '官方伺服器回應錯誤 (HTTP ${response.statusCode})，請檢查網路連線或改用本機匯入。',
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      final client = http.Client();
+      try {
+        final sourceLabel = core.directDownloadUrl != null
+            ? '正在連線至官方 GitHub 開源伺服器...'
+            : '正在連線至官方 Libretro Buildbot...';
+        onProgress?.call(
+          0.03,
+          attempt == 1 ? sourceLabel : '重新連線下載核心（第 $attempt/$maxAttempts 次）...',
         );
-      }
+        final req = http.Request('GET', Uri.parse(url))
+          ..headers['User-Agent'] = 'HandheldEmulator/2.4.2'
+          ..headers['Accept-Encoding'] = 'identity'
+          ..headers['Accept'] = '*/*';
+        final response = await client.send(req).timeout(timeout);
 
-      await coresDir.create(recursive: true);
-      final totalBytes = response.contentLength ?? 0;
-
-      // Case 1: Large Android APK core (Wine + Box64 + DXVK) — stream directly to disk to prevent OOM
-      if (core.isApkInstallerCore) {
-        final fileName = p.basename(Uri.parse(url).path);
-        final outFile = File(p.join(coresDir.path, fileName.isEmpty ? '${core.id}.apk' : fileName));
-        final sink = outFile.openWrite();
-        var received = 0;
-        try {
-          await for (final chunk in response.stream) {
-            sink.add(chunk);
-            received += chunk.length;
-            if (totalBytes > 0) {
-              final pct = (received / totalBytes).clamp(0.0, 1.0);
-              final mb = (received / (1024 * 1024)).toStringAsFixed(1);
-              final totMb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-              onProgress?.call(pct * 0.96, '下載轉譯核心 $mb / $totMb MB');
-            } else {
-              final mb = (received / (1024 * 1024)).toStringAsFixed(1);
-              onProgress?.call(0.5, '下載轉譯核心 $mb MB');
-            }
+        if (response.statusCode != 200) {
+          lastError = 'HTTP ${response.statusCode}';
+          if ((response.statusCode >= 500 || response.statusCode == 429) &&
+              attempt < maxAttempts) {
+            await Future<void>.delayed(Duration(milliseconds: 800 * attempt));
+            continue;
           }
-          await sink.flush();
-        } finally {
-          await sink.close();
-        }
-        onProgress?.call(1.0, '下載完成，準備啟動安裝程式');
-        return CoreDownloadResult(
-          ok: true,
-          message: '已下載合規核心：${core.displayName}（${p.basename(outFile.path)}）',
-          extractedCoreFile: outFile,
-          requiresApkInstall: true,
-        );
-      }
-
-      // Case 2 & 3: Compressed archive (.tar.gz for DXVK or .zip for Libretro cores)
-      final chunks = <int>[];
-      var received = 0;
-      await for (final chunk in response.stream) {
-        chunks.addAll(chunk);
-        received += chunk.length;
-        if (totalBytes > 0) {
-          final pct = (received / totalBytes).clamp(0.0, 1.0);
-          final mb = (received / (1024 * 1024)).toStringAsFixed(2);
-          final totMb = (totalBytes / (1024 * 1024)).toStringAsFixed(2);
-          onProgress?.call(pct * 0.85, '下載中 $mb / $totMb MB');
-        } else {
-          final mb = (received / (1024 * 1024)).toStringAsFixed(2);
-          onProgress?.call(0.5, '下載中 $mb MB');
-        }
-      }
-
-      if (core.isTarGzCore) {
-        onProgress?.call(0.9, '正在解壓縮 DXVK DirectX 轉 Vulkan 模組...');
-        final gzBytes = GZipDecoder().decodeBytes(chunks);
-        final tarArchive = TarDecoder().decodeBytes(gzBytes);
-        final dxvkDir = Directory(p.join(coresDir.path, 'dxvk'));
-        await dxvkDir.create(recursive: true);
-
-        File? primaryDll;
-        var dllCount = 0;
-        for (final item in tarArchive) {
-          if (!item.isFile) continue;
-          final lower = item.name.toLowerCase();
-          if (!lower.endsWith('.dll')) continue;
-          final parts = p.posix.split(p.posix.normalize(item.name));
-          final archFolder = parts.contains('x64')
-              ? 'x64'
-              : parts.contains('x32')
-                  ? 'x32'
-                  : 'dll';
-          final outFile = File(p.join(dxvkDir.path, archFolder, p.basename(item.name)));
-          await outFile.parent.create(recursive: true);
-          await outFile.writeAsBytes(item.content as List<int>, flush: true);
-          dllCount++;
-          if (archFolder == 'x64' && p.basename(lower) == 'd3d11.dll') {
-            primaryDll = outFile;
-          } else {
-            primaryDll ??= outFile;
-          }
-        }
-        if (primaryDll == null) {
-          return const CoreDownloadResult(
+          return CoreDownloadResult(
             ok: false,
-            message: 'DXVK 壓縮檔中找不到有效的 DirectX 轉譯 DLL。',
+            message: '官方伺服器回應錯誤 (HTTP ${response.statusCode})，請檢查網路連線或改用本機匯入。',
           );
         }
-        onProgress?.call(1.0, 'DXVK 模組解壓完成（共 $dllCount 個 DLL）');
+
+        await coresDir.create(recursive: true);
+        final totalBytes = response.contentLength ?? 0;
+
+        // Case 1: Large Android APK core (Wine + Box64 + DXVK) — stream directly to disk to prevent OOM
+        if (core.isApkInstallerCore) {
+          final fileName = p.basename(Uri.parse(url).path);
+          final outFile = File(p.join(coresDir.path, fileName.isEmpty ? '${core.id}.apk' : fileName));
+          final tmpFile = File('${outFile.path}.part_${DateTime.now().microsecondsSinceEpoch}');
+          final sink = tmpFile.openWrite();
+          var received = 0;
+          try {
+            await for (final chunk in response.stream.timeout(timeout)) {
+              sink.add(chunk);
+              received += chunk.length;
+              final displayTotal = received > totalBytes ? received : totalBytes;
+              if (displayTotal > 0) {
+                final pct = (received / displayTotal).clamp(0.0, 1.0);
+                final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+                final totMb = (displayTotal / (1024 * 1024)).toStringAsFixed(1);
+                onProgress?.call(pct * 0.96, '下載轉譯核心 $mb / $totMb MB');
+              } else {
+                final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+                onProgress?.call(0.5, '下載轉譯核心 $mb MB');
+              }
+            }
+            await sink.flush();
+          } catch (e) {
+            await sink.close();
+            try {
+              if (await tmpFile.exists()) await tmpFile.delete();
+            } catch (_) {}
+            rethrow;
+          }
+          await sink.close();
+          if (await outFile.exists()) {
+            try {
+              await outFile.delete();
+            } catch (_) {}
+          }
+          await tmpFile.rename(outFile.path);
+          onProgress?.call(1.0, '下載完成，準備啟動安裝程式');
+          return CoreDownloadResult(
+            ok: true,
+            message: '已下載合規核心：${core.displayName}（${p.basename(outFile.path)}）',
+            extractedCoreFile: outFile,
+            requiresApkInstall: true,
+          );
+        }
+
+        // Case 2 & 3: Compressed archive (.tar.gz for DXVK or .zip for Libretro cores)
+        final chunks = <int>[];
+        var received = 0;
+        await for (final chunk in response.stream.timeout(timeout)) {
+          chunks.addAll(chunk);
+          received += chunk.length;
+          final displayTotal = received > totalBytes ? received : totalBytes;
+          if (displayTotal > 0) {
+            final pct = (received / displayTotal).clamp(0.0, 1.0);
+            final mb = (received / (1024 * 1024)).toStringAsFixed(2);
+            final totMb = (displayTotal / (1024 * 1024)).toStringAsFixed(2);
+            onProgress?.call(pct * 0.85, '下載中 $mb / $totMb MB');
+          } else {
+            final mb = (received / (1024 * 1024)).toStringAsFixed(2);
+            onProgress?.call(0.5, '下載中 $mb MB');
+          }
+        }
+
+        if (chunks.isEmpty) {
+          throw const HttpException('伺服器回傳空白核心檔');
+        }
+
+        if (core.isTarGzCore) {
+          onProgress?.call(0.9, '正在解壓縮 DXVK DirectX 轉 Vulkan 模組...');
+          final gzBytes = GZipDecoder().decodeBytes(chunks);
+          final tarArchive = TarDecoder().decodeBytes(gzBytes);
+          final dxvkDir = Directory(p.join(coresDir.path, 'dxvk'));
+          await dxvkDir.create(recursive: true);
+
+          File? primaryDll;
+          var dllCount = 0;
+          for (final item in tarArchive) {
+            if (!item.isFile) continue;
+            final lower = item.name.toLowerCase();
+            if (!lower.endsWith('.dll')) continue;
+            final parts = p.posix.split(p.posix.normalize(item.name));
+            final archFolder = parts.contains('x64')
+                ? 'x64'
+                : parts.contains('x32')
+                    ? 'x32'
+                    : 'dll';
+            final outFile = File(p.join(dxvkDir.path, archFolder, p.basename(item.name)));
+            await outFile.parent.create(recursive: true);
+            await outFile.writeAsBytes(item.content as List<int>, flush: true);
+            dllCount++;
+            if (archFolder == 'x64' && p.basename(lower) == 'd3d11.dll') {
+              primaryDll = outFile;
+            } else {
+              primaryDll ??= outFile;
+            }
+          }
+          if (primaryDll == null) {
+            return const CoreDownloadResult(
+              ok: false,
+              message: 'DXVK 壓縮檔中找不到有效的 DirectX 轉譯 DLL。',
+            );
+          }
+          onProgress?.call(1.0, 'DXVK 模組解壓完成（共 $dllCount 個 DLL）');
+          return CoreDownloadResult(
+            ok: true,
+            message: '已安裝合規核心：${core.displayName}（已解壓 $dllCount 個 Vulkan 轉譯 DLL 至 cores/dxvk）',
+            extractedCoreFile: primaryDll,
+          );
+        }
+
+        onProgress?.call(0.9, '正在解壓縮開源核心檔案...');
+        final archive = ZipDecoder().decodeBytes(chunks);
+
+        File? extracted;
+        for (final item in archive) {
+          if (!item.isFile) continue;
+          final lower = item.name.toLowerCase();
+          if (lower.endsWith('.so') || lower.endsWith('.dll')) {
+            final outPath = p.join(coresDir.path, p.basename(item.name));
+            final outFile = File(outPath);
+            final tmpOut = File('$outPath.part_${DateTime.now().microsecondsSinceEpoch}');
+            await tmpOut.writeAsBytes(item.content as List<int>, flush: true);
+            try {
+              if (await outFile.exists()) await outFile.delete();
+              extracted = await tmpOut.rename(outPath);
+            } catch (_) {
+              await outFile.writeAsBytes(item.content as List<int>, flush: true);
+              try {
+                if (await tmpOut.exists()) await tmpOut.delete();
+              } catch (_) {}
+              extracted = outFile;
+            }
+            break;
+          }
+        }
+
+        if (extracted == null || !await extracted.exists()) {
+          return const CoreDownloadResult(
+            ok: false,
+            message: '壓縮檔內找不到有效的 .so / .dll 核心檔案。',
+          );
+        }
+
+        onProgress?.call(1.0, '核心下載完成');
         return CoreDownloadResult(
           ok: true,
-          message: '已安裝合規核心：${core.displayName}（已解壓 $dllCount 個 Vulkan 轉譯 DLL 至 cores/dxvk）',
-          extractedCoreFile: primaryDll,
+          message: '已成功下載合規核心：${core.displayName} (${p.basename(extracted.path)})',
+          extractedCoreFile: extracted,
         );
-      }
-
-      onProgress?.call(0.9, '正在解壓縮開源核心檔案...');
-      final archive = ZipDecoder().decodeBytes(chunks);
-
-      File? extracted;
-      for (final item in archive) {
-        if (!item.isFile) continue;
-        final lower = item.name.toLowerCase();
-        if (lower.endsWith('.so') || lower.endsWith('.dll')) {
-          final outPath = p.join(coresDir.path, p.basename(item.name));
-          final outFile = File(outPath);
-          await outFile.writeAsBytes(item.content as List<int>, flush: true);
-          extracted = outFile;
-          break;
+      } catch (e) {
+        lastError = e;
+        if (attempt < maxAttempts) {
+          await Future<void>.delayed(Duration(milliseconds: 800 * attempt));
+          continue;
         }
+      } finally {
+        client.close();
       }
-
-      if (extracted == null || !await extracted.exists()) {
-        return const CoreDownloadResult(
-          ok: false,
-          message: '壓縮檔內找不到有效的 .so / .dll 核心檔案。',
-        );
-      }
-
-      onProgress?.call(1.0, '核心下載完成');
-      return CoreDownloadResult(
-        ok: true,
-        message: '已成功下載合規核心：${core.displayName} (${p.basename(extracted.path)})',
-        extractedCoreFile: extracted,
-      );
-    } catch (e) {
-      return CoreDownloadResult(
-        ok: false,
-        message: '下載核心失敗：$e',
-      );
-    } finally {
-      client.close();
     }
+
+    return CoreDownloadResult(
+      ok: false,
+      message: '下載核心失敗（已重試 $maxAttempts 次）：$lastError',
+    );
   }
 }

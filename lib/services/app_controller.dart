@@ -774,25 +774,12 @@ class AppController extends ChangeNotifier {
 
     File targetFile = sourceFile;
     if (copyToRomsDir) {
-      try {
-        final consoleRomDir = Directory(p.join(romsDir.path, detected));
-        await consoleRomDir.create(recursive: true);
-        final baseName = p.basename(sourceFile.path);
-        final destFile = File(p.join(consoleRomDir.path, baseName));
-        if (sourceFile.path != destFile.path) {
-          await sourceFile.copy(destFile.path);
-        }
-        targetFile = destFile;
-      } catch (_) {
-        // Fallback to default app romsDir if custom folder is read-only
-        final fallbackDir = Directory(p.join(defaultRomsDir.path, detected));
-        await fallbackDir.create(recursive: true);
-        final destFile = File(p.join(fallbackDir.path, p.basename(sourceFile.path)));
-        if (sourceFile.path != destFile.path) {
-          await sourceFile.copy(destFile.path);
-        }
-        targetFile = destFile;
+      final resolved = await resolveWritableRomsDir(subFolder: detected);
+      final destFile = File(p.join(resolved.dir.path, p.basename(sourceFile.path)));
+      if (sourceFile.path != destFile.path) {
+        await sourceFile.copy(destFile.path);
       }
+      targetFile = destFile;
     }
 
     final hash = await _computeFileHashLowMem(targetFile);
@@ -824,22 +811,39 @@ class AppController extends ChangeNotifier {
     return entry;
   }
 
-  /// Downloads and installs a verified free copyright-free game directly into `romsDir`.
+  /// Resolves a verified writable ROM directory (optionally with [subFolder]),
+  /// performing a real write probe so Android Scoped Storage or read-only Windows
+  /// custom paths automatically fall back to [defaultRomsDir].
+  Future<({Directory dir, bool usedFallback})> resolveWritableRomsDir({
+    String? subFolder,
+  }) async {
+    final primary = subFolder == null || subFolder.isEmpty
+        ? romsDir
+        : Directory(p.join(romsDir.path, subFolder));
+    if (await FreeGameDownloadService.isDirectoryWritable(primary)) {
+      return (dir: primary, usedFallback: false);
+    }
+    final fallback = subFolder == null || subFolder.isEmpty
+        ? defaultRomsDir
+        : Directory(p.join(defaultRomsDir.path, subFolder));
+    await fallback.create(recursive: true);
+    return (dir: fallback, usedFallback: primary.path != fallback.path);
+  }
+
+  /// Downloads and installs a verified free copyright-free game directly into a
+  /// verified writable ROM folder (auto-falling back to `defaultRomsDir` when the
+  /// custom ROM folder is blocked by Android Scoped Storage or Windows permissions).
   Future<({bool ok, GameEntry? game, String message})> downloadAndInstallFreeGame(
     FreeGameSpec spec, {
     void Function(double progress, String status)? onProgress,
   }) async {
-    Directory targetDir = Directory(p.join(romsDir.path, spec.consoleId));
-    try {
-      await targetDir.create(recursive: true);
-    } catch (_) {
-      targetDir = Directory(p.join(defaultRomsDir.path, spec.consoleId));
-      await targetDir.create(recursive: true);
-    }
+    final primaryDir = Directory(p.join(romsDir.path, spec.consoleId));
+    final fallbackDir = Directory(p.join(defaultRomsDir.path, spec.consoleId));
 
     final dl = await freeGameService.downloadFreeGame(
       game: spec,
-      targetConsoleRomDir: targetDir,
+      targetConsoleRomDir: primaryDir,
+      fallbackConsoleRomDir: fallbackDir,
       onProgress: onProgress,
     );
     if (!dl.ok || dl.romFile == null) {

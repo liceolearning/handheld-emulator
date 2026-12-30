@@ -20,6 +20,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#include <filesystem>
 typedef HMODULE he_dl_handle;
 #else
 #include <dlfcn.h>
@@ -32,6 +33,61 @@ typedef void *he_dl_handle;
 #endif
 
 namespace {
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(const char *utf8) {
+  if (!utf8 || !utf8[0]) return std::wstring();
+  const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+  if (needed <= 1) return std::wstring();
+  std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), needed);
+  return out;
+}
+
+std::string utf8_to_core_path(const char *utf8) {
+  if (!utf8 || !utf8[0]) return std::string();
+  bool has_non_ascii = false;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(utf8); *p; ++p) {
+    if (*p >= 0x80) {
+      has_non_ascii = true;
+      break;
+    }
+  }
+  if (!has_non_ascii) return std::string(utf8);
+  const std::wstring wide = utf8_to_wide(utf8);
+  if (wide.empty()) return std::string(utf8);
+  // Prefer 8.3 ASCII short path if NTFS generated one, otherwise convert to active ANSI codepage
+  // so C-based Libretro cores using fopen() on Traditional Chinese Windows (CP950) can open files.
+  wchar_t short_buf[4096];
+  const DWORD short_len = GetShortPathNameW(wide.c_str(), short_buf, 4096);
+  const std::wstring &chosen = (short_len > 0 && short_len < 4096) ? std::wstring(short_buf, short_len) : wide;
+  const int ansi_len = WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  if (ansi_len <= 1) return std::string(utf8);
+  std::string ansi(static_cast<size_t>(ansi_len - 1), '\0');
+  WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, ansi.data(), ansi_len, nullptr, nullptr);
+  return ansi;
+}
+
+std::ifstream open_utf8_ifstream(const char *utf8_path, std::ios::openmode mode) {
+  return std::ifstream(std::filesystem::path(utf8_to_wide(utf8_path)), mode);
+}
+
+std::ofstream open_utf8_ofstream(const char *utf8_path, std::ios::openmode mode) {
+  return std::ofstream(std::filesystem::path(utf8_to_wide(utf8_path)), mode);
+}
+#else
+std::string utf8_to_core_path(const char *utf8) {
+  return utf8 ? std::string(utf8) : std::string();
+}
+
+std::ifstream open_utf8_ifstream(const char *utf8_path, std::ios::openmode mode) {
+  return std::ifstream(utf8_path, mode);
+}
+
+std::ofstream open_utf8_ofstream(const char *utf8_path, std::ios::openmode mode) {
+  return std::ofstream(utf8_path, mode);
+}
+#endif
 
 // Low-latency native audio output (48 kHz Stereo Int16 PCM)
 // - Android: OpenSL ES (API 24..36 compatible, zero JNI overhead)
@@ -854,8 +910,8 @@ HE_API int32_t he_core_load(const char *core_path, const char *system_dir,
   }
 
   g_host.core_path = core_path;
-  g_host.system_dir = system_dir ? system_dir : "";
-  g_host.save_dir = save_dir ? save_dir : "";
+  g_host.system_dir = utf8_to_core_path(system_dir);
+  g_host.save_dir = utf8_to_core_path(save_dir);
   g_host.has_disk_cb = false;
   g_host.has_frame_time_cb = false;
   g_host.frame_time_cb = {};
@@ -870,10 +926,17 @@ HE_API int32_t he_core_load(const char *core_path, const char *system_dir,
   g_host.pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 
 #ifdef _WIN32
-  g_host.lib = LoadLibraryA(core_path);
-  if (!g_host.lib) {
-    g_host.last_error = "LoadLibrary failed for core";
-    return -2;
+  {
+    const std::wstring wcore = utf8_to_wide(core_path);
+    g_host.lib = LoadLibraryExW(wcore.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!g_host.lib) {
+      g_host.lib = LoadLibraryW(wcore.c_str());
+    }
+    if (!g_host.lib) {
+      const DWORD err = GetLastError();
+      g_host.last_error = "LoadLibraryW failed for core (Win32 error " + std::to_string(err) + ")";
+      return -2;
+    }
   }
 #else
   g_host.lib = dlopen(core_path, RTLD_LAZY);
@@ -1008,11 +1071,12 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
     return 0;
   }
 
+  const std::string core_rom_path = utf8_to_core_path(rom_path);
   retro_game_info info{};
-  info.path = rom_path;
+  info.path = core_rom_path.c_str();
 
   if (!g_host.sys_info.need_fullpath) {
-    std::ifstream f(rom_path, std::ios::binary | std::ios::ate);
+    std::ifstream f = open_utf8_ifstream(rom_path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
       g_host.last_error = "Failed to open ROM file";
       return -2;
@@ -1027,7 +1091,7 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
     f.read(reinterpret_cast<char *>(g_host.rom_buffer.data()), sz);
 
     if (ips_patch_path && ips_patch_path[0]) {
-      std::ifstream pf(ips_patch_path, std::ios::binary | std::ios::ate);
+      std::ifstream pf = open_utf8_ifstream(ips_patch_path, std::ios::binary | std::ios::ate);
       if (pf.is_open()) {
         auto psz = pf.tellg();
         if (psz > 0) {
@@ -1196,7 +1260,7 @@ HE_API int32_t he_state_save_to_file(const char *state_path) {
   if (sz == 0) return -2;
   std::vector<uint8_t> buf(sz);
   if (!g_host.retro_serialize(buf.data(), sz)) return -3;
-  std::ofstream out(state_path, std::ios::binary | std::ios::trunc);
+  std::ofstream out = open_utf8_ofstream(state_path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) return -4;
   out.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(sz));
   return out.good() ? 0 : -5;
@@ -1205,7 +1269,7 @@ HE_API int32_t he_state_save_to_file(const char *state_path) {
 HE_API int32_t he_state_load_from_file(const char *state_path) {
   std::lock_guard<std::mutex> lock(g_host.mtx);
   if (!g_host.game_loaded || !state_path) return -1;
-  std::ifstream in(state_path, std::ios::binary | std::ios::ate);
+  std::ifstream in = open_utf8_ifstream(state_path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) return -2;
   auto sz = in.tellg();
   if (sz <= 0) return -3;
@@ -1221,7 +1285,7 @@ HE_API int32_t he_sram_save_to_file(const char *sram_path) {
   size_t sz = g_host.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
   void *ptr = g_host.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
   if (!ptr || sz == 0) return 1;  // No SRAM used by this game
-  std::ofstream out(sram_path, std::ios::binary | std::ios::trunc);
+  std::ofstream out = open_utf8_ofstream(sram_path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) return -2;
   out.write(reinterpret_cast<const char *>(ptr), static_cast<std::streamsize>(sz));
   return out.good() ? 0 : -3;
@@ -1233,7 +1297,7 @@ HE_API int32_t he_sram_load_from_file(const char *sram_path) {
   size_t sz = g_host.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
   void *ptr = g_host.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
   if (!ptr || sz == 0) return 1;
-  std::ifstream in(sram_path, std::ios::binary | std::ios::ate);
+  std::ifstream in = open_utf8_ifstream(sram_path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) return -2;
   auto file_sz = static_cast<size_t>(in.tellg());
   in.seekg(0, std::ios::beg);

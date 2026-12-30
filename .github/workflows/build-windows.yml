@@ -36,23 +36,23 @@ jobs:
           Copy-Item "README.md" -Destination "build\windows\x64\runner\Release\" -Force
           Copy-Item "build_win11.bat" -Destination "build\windows\x64\runner\Release\" -Force
           Copy-Item "build_windows.bat" -Destination "build\windows\x64\runner\Release\" -Force
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.4.1-win11-x64.zip" -Force
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "handheld-emu-v2.4.2-win11-x64.zip" -Force
 
       - name: Upload Windows 11 Portable Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: handheld-emu-v2.4.1-win11-x64
-          path: handheld-emu-v2.4.1-win11-x64.zip
+          name: handheld-emu-v2.4.2-win11-x64
+          path: handheld-emu-v2.4.2-win11-x64.zip
 
-      - name: Publish portable ZIP to GitHub Release v2.4.1
+      - name: Publish portable ZIP to GitHub Release v2.4.2
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Continue"
-          gh release view v2.4.1 2>$null
+          gh release view v2.4.2 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v2.4.1 --title "Handheld Emulator v2.4.1 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.4.1: fixes Wi-Fi transfer Scoped Storage permission fallback & request draining (resolving Firefox NetworkError), keeps Android screen awake during Wi-Fi transfer, and forces Android SCREEN_ORIENTATION_SENSOR rotation even when system Portrait Lock is enabled."
+            gh release create v2.4.2 --title "Handheld Emulator v2.4.2 (Windows 11 x64)" --notes "Portable Windows 11 x64 release v2.4.2: fixes free open-source game individual & batch downloads (write-probe fallback to internal storage when custom ROM folder is blocked by Android Scoped Storage or Windows permissions, 3x automatic retry, 30s timeout, identity encoding, and safe temp-file writes), plus full Windows 11 UTF-8/Unicode (LoadLibraryW & std::filesystem::path) core/ROM/save path support on Traditional Chinese Windows (CP950)."
           }
           $ErrorActionPreference = "Stop"
-          gh release upload v2.4.1 "handheld-emu-v2.4.1-win11-x64.zip" "build_win11.bat" --clobber
+          gh release upload v2.4.2 "handheld-emu-v2.4.2-win11-x64.zip" "build_win11.bat" --clobber

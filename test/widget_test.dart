@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:archive/archive.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -654,5 +655,68 @@ void main() {
     );
     expect(browseFallback.ok, isTrue);
     expect(browseFallback.files.any((f) => f.relativePath == 'GameDir/Marie.exe'), isTrue);
+
+    // 7. v2.4.2 FreeGameDownloadService & AppController unwritable romsDir fallback + 503 retry
+    var wasmHits = 0;
+    final mockServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() async => mockServer.close(force: true));
+    final gbaZipArchive = Archive()
+      ..addFile(ArchiveFile('Celeste.gba', 4, [0x01, 0x02, 0x03, 0x04]));
+    final gbaZipBytes = ZipEncoder().encode(gbaZipArchive);
+    mockServer.listen((HttpRequest req) async {
+      if (req.uri.path == '/snake.wasm') {
+        wasmHits++;
+        if (wasmHits == 1) {
+          req.response.statusCode = 503;
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        req.response.add([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        await req.response.close();
+      } else if (req.uri.path == '/celeste.zip') {
+        req.response.statusCode = 200;
+        req.response.add(gbaZipBytes);
+        await req.response.close();
+      } else {
+        req.response.statusCode = 404;
+        await req.response.close();
+      }
+    });
+
+    await controller.setCustomRomsDirectory('/proc/nonexistent_scoped_roms');
+    final directSpec = FreeGameSpec(
+      id: 'test_snake',
+      title: 'Test Snake',
+      consoleId: 'wasm4',
+      description: 'test',
+      license: 'MIT',
+      sizeBytes: 8,
+      downloadUrl: 'http://127.0.0.1:${mockServer.port}/snake.wasm',
+      fileName: 'snake.wasm',
+    );
+    final dlDirect = await controller.downloadAndInstallFreeGame(directSpec);
+    expect(dlDirect.ok, isTrue);
+    expect(wasmHits, 2); // Verified automatic retry after transient HTTP 503
+    expect(dlDirect.game, isNotNull);
+    expect(dlDirect.game!.romPath.startsWith(controller.defaultRomsDir.path), isTrue);
+    expect(File(dlDirect.game!.romPath).readAsBytesSync().length, 8);
+
+    final zipSpec = FreeGameSpec(
+      id: 'test_celeste',
+      title: 'Test Celeste GBA',
+      consoleId: 'gba',
+      description: 'test zip',
+      license: 'MIT',
+      sizeBytes: gbaZipBytes.length,
+      downloadUrl: 'http://127.0.0.1:${mockServer.port}/celeste.zip',
+      fileName: 'Celeste_Classic_GBA.gba',
+      extractZipEntryExt: '.gba',
+    );
+    final dlZip = await controller.downloadAndInstallFreeGame(zipSpec);
+    expect(dlZip.ok, isTrue);
+    expect(dlZip.game, isNotNull);
+    expect(dlZip.game!.romPath.startsWith(controller.defaultRomsDir.path), isTrue);
+    expect(File(dlZip.game!.romPath).readAsBytesSync(), [0x01, 0x02, 0x03, 0x04]);
   });
 }

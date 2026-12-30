@@ -261,92 +261,259 @@ class FreeGamesCatalog {
 }
 
 class FreeGameDownloadService {
+  static const Duration _requestTimeout = Duration(seconds: 30);
+  static const int _maxAttempts = 3;
+
+  /// Verifies that [dir] can actually create and write a file (Android 11-16
+  /// Scoped Storage allows `Directory.create` to succeed on `/storage/emulated/0/...`
+  /// while rejecting `File.openWrite` with `EPERM`).
+  static Future<bool> isDirectoryWritable(Directory dir) async {
+    try {
+      await dir.create(recursive: true);
+      final probe = File(
+        p.join(dir.path, '.he_write_probe_${DateTime.now().microsecondsSinceEpoch}.tmp'),
+      );
+      await probe.writeAsBytes(const [0x48, 0x45], flush: true);
+      if (await probe.exists()) {
+        await probe.delete();
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<({Directory dir, bool usedFallback})> _resolveWritableDir(
+    Directory primary,
+    Directory? fallback,
+  ) async {
+    if (await isDirectoryWritable(primary)) {
+      return (dir: primary, usedFallback: false);
+    }
+    if (fallback != null && fallback.path != primary.path) {
+      if (await isDirectoryWritable(fallback)) {
+        return (dir: fallback, usedFallback: true);
+      }
+    }
+    // Last attempt: create primary and let caller surface the exact OS error.
+    await primary.create(recursive: true);
+    return (dir: primary, usedFallback: false);
+  }
+
+  Future<File> _commitTempFile(File tempFile, File finalFile) async {
+    try {
+      if (await finalFile.exists()) {
+        await finalFile.delete();
+      }
+      return await tempFile.rename(finalFile.path);
+    } catch (_) {
+      // Cross-device rename or Windows transient lock fallback: copy + delete temp.
+      final bytes = await tempFile.readAsBytes();
+      await finalFile.writeAsBytes(bytes, flush: true);
+      try {
+        if (await tempFile.exists()) await tempFile.delete();
+      } catch (_) {}
+      return finalFile;
+    }
+  }
+
   /// Streams a free copyright-free game cleanly to disk (low RAM usage for 4GB devices)
-  /// and extracts the target ROM/WAD if packaged inside a zip.
-  Future<({bool ok, File? romFile, String message})> downloadFreeGame({
+  /// with automatic fallback to [fallbackConsoleRomDir] if [targetConsoleRomDir] is
+  /// read-only or blocked by Android Scoped Storage / Windows folder permissions,
+  /// plus automatic network retries and timeouts.
+  Future<({bool ok, File? romFile, bool usedFallbackDir, String message})> downloadFreeGame({
     required FreeGameSpec game,
     required Directory targetConsoleRomDir,
+    Directory? fallbackConsoleRomDir,
     void Function(double progress, String status)? onProgress,
   }) async {
-    final client = http.Client();
+    Directory activeDir;
+    bool usedFallback = false;
     try {
-      await targetConsoleRomDir.create(recursive: true);
-      onProgress?.call(0.03, '連線下載中...');
-      final req = http.Request('GET', Uri.parse(game.downloadUrl))
-        ..headers['User-Agent'] = 'HandheldEmulator/2.0';
-      final response = await client.send(req);
-
-      if (response.statusCode != 200) {
-        return (
-          ok: false,
-          romFile: null,
-          message: '下載失敗 (HTTP ${response.statusCode})，請檢查網路連線。',
-        );
-      }
-
-      final totalBytes = response.contentLength ?? game.sizeBytes;
-      final needsExtract = game.extractZipEntryExt != null && !game.keepZipIntact;
-      final tempFile = File(
-        p.join(
-          targetConsoleRomDir.path,
-          needsExtract ? '_tmp_${game.id}.zip' : game.fileName,
-        ),
+      final resolved = await _resolveWritableDir(targetConsoleRomDir, fallbackConsoleRomDir);
+      activeDir = resolved.dir;
+      usedFallback = resolved.usedFallback;
+    } catch (e) {
+      return (
+        ok: false,
+        romFile: null,
+        usedFallbackDir: false,
+        message: '下載資料夾無法寫入：$e',
       );
-      final sink = tempFile.openWrite();
-      var received = 0;
+    }
+
+    final needsExtract = game.extractZipEntryExt != null && !game.keepZipIntact;
+    Object? lastError;
+
+    for (var attempt = 1; attempt <= _maxAttempts; attempt++) {
+      final client = http.Client();
+      File? tempFile;
       try {
-        await for (final chunk in response.stream) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (totalBytes > 0) {
-            final pct = (received / totalBytes).clamp(0.0, 1.0);
-            onProgress?.call(
-              needsExtract ? pct * 0.85 : pct,
-              '下載中 ${FreeGamesCatalog.formatBytes(received)} / ${FreeGamesCatalog.formatBytes(totalBytes)}',
+        onProgress?.call(
+          0.03,
+          attempt == 1 ? '連線下載中...' : '重新連線下載中（第 $attempt/$_maxAttempts 次）...',
+        );
+
+        final req = http.Request('GET', Uri.parse(game.downloadUrl))
+          ..headers['User-Agent'] = 'HandheldEmulator/2.4.2'
+          ..headers['Accept-Encoding'] = 'identity'
+          ..headers['Accept'] = '*/*';
+
+        final response = await client.send(req).timeout(_requestTimeout);
+
+        if (response.statusCode != 200) {
+          lastError = 'HTTP ${response.statusCode}';
+          // Retry transient 5xx / 429; fail fast on 404/403
+          if (response.statusCode >= 500 || response.statusCode == 429) {
+            if (attempt < _maxAttempts) {
+              await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+              continue;
+            }
+          }
+          return (
+            ok: false,
+            romFile: null,
+            usedFallbackDir: usedFallback,
+            message: '下載失敗 (HTTP ${response.statusCode})，請檢查網路連線。',
+          );
+        }
+
+        final headerLen = response.contentLength ?? 0;
+        final expectedTotal = headerLen > 0 ? headerLen : game.sizeBytes;
+        final stamp = DateTime.now().microsecondsSinceEpoch;
+        tempFile = File(
+          p.join(
+            activeDir.path,
+            '_dl_${game.id}_$stamp${needsExtract ? '.zip.part' : '.part'}',
+          ),
+        );
+
+        IOSink sink;
+        try {
+          sink = tempFile.openWrite();
+        } on FileSystemException {
+          // If primary dir failed unexpectedly on openWrite, switch to fallback dir immediately.
+          if (!usedFallback &&
+              fallbackConsoleRomDir != null &&
+              fallbackConsoleRomDir.path != activeDir.path &&
+              await isDirectoryWritable(fallbackConsoleRomDir)) {
+            activeDir = fallbackConsoleRomDir;
+            usedFallback = true;
+            tempFile = File(
+              p.join(
+                activeDir.path,
+                '_dl_${game.id}_$stamp${needsExtract ? '.zip.part' : '.part'}',
+              ),
             );
+            sink = tempFile.openWrite();
+          } else {
+            rethrow;
           }
         }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
 
-      if (!needsExtract) {
-        onProgress?.call(1.0, '安裝完成');
-        return (ok: true, romFile: tempFile, message: '已安裝免費遊戲：${game.title}');
-      }
-
-      onProgress?.call(0.9, '正在解壓縮遊戲卡帶...');
-      final zipBytes = await tempFile.readAsBytes();
-      final archive = ZipDecoder().decodeBytes(zipBytes);
-      final wanted = game.extractZipEntryExt!.toLowerCase();
-      File? extracted;
-
-      for (final item in archive) {
-        if (!item.isFile) continue;
-        final lower = item.name.toLowerCase();
-        if (lower.endsWith(wanted) ||
-            (wanted == '.sfc' && (lower.endsWith('.smc') || lower.endsWith('.sfc')))) {
-          final out = File(p.join(targetConsoleRomDir.path, game.fileName));
-          await out.writeAsBytes(item.content as List<int>, flush: true);
-          extracted = out;
-          break;
+        var received = 0;
+        try {
+          await for (final chunk in response.stream.timeout(_requestTimeout)) {
+            sink.add(chunk);
+            received += chunk.length;
+            final displayTotal = received > expectedTotal ? received : expectedTotal;
+            if (displayTotal > 0) {
+              final pct = (received / displayTotal).clamp(0.0, 1.0);
+              onProgress?.call(
+                needsExtract ? pct * 0.85 : pct * 0.95,
+                '下載中 ${FreeGamesCatalog.formatBytes(received)} / ${FreeGamesCatalog.formatBytes(displayTotal)}',
+              );
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
         }
-      }
 
-      try {
-        await tempFile.delete();
-      } catch (_) {}
+        if (received == 0 || !await tempFile.exists() || await tempFile.length() == 0) {
+          throw const HttpException('伺服器回傳空白檔案');
+        }
 
-      if (extracted == null) {
-        return (ok: false, romFile: null, message: '壓縮檔內找不到預期的遊戲檔案。');
+        if (!needsExtract) {
+          final finalFile = File(p.join(activeDir.path, game.fileName));
+          final committed = await _commitTempFile(tempFile, finalFile);
+          tempFile = null;
+          onProgress?.call(1.0, '安裝完成');
+          final fallbackHint = usedFallback ? '（自訂資料夾無權限，已自動改存 App 內建空間）' : '';
+          return (
+            ok: true,
+            romFile: committed,
+            usedFallbackDir: usedFallback,
+            message: '已安裝免費遊戲：${game.title}$fallbackHint',
+          );
+        }
+
+        onProgress?.call(0.9, '正在解壓縮遊戲卡帶...');
+        final zipBytes = await tempFile.readAsBytes();
+        if (zipBytes.length < 4 || zipBytes[0] != 0x50 || zipBytes[1] != 0x4B) {
+          throw const FormatException('下載的壓縮檔格式不完整');
+        }
+        final archive = ZipDecoder().decodeBytes(zipBytes);
+        final wanted = game.extractZipEntryExt!.toLowerCase();
+        File? extracted;
+
+        for (final item in archive) {
+          if (!item.isFile) continue;
+          final lower = item.name.toLowerCase();
+          if (lower.endsWith(wanted) ||
+              (wanted == '.sfc' && (lower.endsWith('.smc') || lower.endsWith('.sfc')))) {
+            final extractTmp = File(
+              p.join(activeDir.path, '_ext_${game.id}_$stamp.part'),
+            );
+            await extractTmp.writeAsBytes(item.content as List<int>, flush: true);
+            final finalOut = File(p.join(activeDir.path, game.fileName));
+            extracted = await _commitTempFile(extractTmp, finalOut);
+            break;
+          }
+        }
+
+        try {
+          if (await tempFile.exists()) await tempFile.delete();
+        } catch (_) {}
+        tempFile = null;
+
+        if (extracted == null) {
+          return (
+            ok: false,
+            romFile: null,
+            usedFallbackDir: usedFallback,
+            message: '壓縮檔內找不到預期的遊戲檔案（$wanted）。',
+          );
+        }
+        onProgress?.call(1.0, '安裝完成');
+        final fallbackHint = usedFallback ? '（自訂資料夾無權限，已自動改存 App 內建空間）' : '';
+        return (
+          ok: true,
+          romFile: extracted,
+          usedFallbackDir: usedFallback,
+          message: '已安裝免費遊戲：${game.title}$fallbackHint',
+        );
+      } catch (e) {
+        lastError = e;
+        if (tempFile != null) {
+          try {
+            if (await tempFile.exists()) await tempFile.delete();
+          } catch (_) {}
+        }
+        if (attempt < _maxAttempts) {
+          await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+          continue;
+        }
+      } finally {
+        client.close();
       }
-      onProgress?.call(1.0, '安裝完成');
-      return (ok: true, romFile: extracted, message: '已安裝免費遊戲：${game.title}');
-    } catch (e) {
-      return (ok: false, romFile: null, message: '下載安裝失敗：$e');
-    } finally {
-      client.close();
     }
+
+    return (
+      ok: false,
+      romFile: null,
+      usedFallbackDir: usedFallback,
+      message: '下載安裝失敗（已重試 $_maxAttempts 次）：$lastError',
+    );
   }
 }

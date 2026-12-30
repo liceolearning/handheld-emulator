@@ -1,4 +1,4 @@
-# 掌機模擬器 (Handheld Emulator) v2.4.1 繁體中文說明書
+# 掌機模擬器 (Handheld Emulator) v2.4.2 繁體中文說明書
 
 > **語言 / Language**：**繁體中文 (README.zh-TW.md)** | [English (README.md)](./README.md)
 
@@ -10,14 +10,11 @@
 
 ---
 
-## v2.4.1 新功能與修復亮點
+## v2.4.2 新功能與修復亮點
 
-1. **修復 Android（含三星 One UI）Google 雲端硬碟 OAuth 登入失敗**：改用 Chrome Custom Tabs、自動切回前景並加入前景恢復重試，徹底解決背景 DNS 被封鎖（`Failed host lookup: oauth2.googleapis.com`）問題。
-2. **遊戲資料夾改路徑不再自動掃描**：變更自訂遊戲資料夾僅儲存路徑，想匯入遊戲時再自行點「掃描資料夾」。
-3. **Win11／DOS 執行檔嚴格過濾與人工確認**：掃描資料夾時自動排除安裝／反安裝／系統工具與 `.msi`/`.lnk`，且剩餘 `.exe`/`.com`/`.bat` 預設全不勾選，經您逐一確認為遊戲才會加入。
-4. **遊戲與合規核心皆支援「一鍵全部移除」**（Android 手機與 Windows 11 電腦同步支援，移除內建核心後亦可隨時一鍵恢復）。
-5. **全部主機皆可網路下載／自訂縮圖 ＋ Win11 1920×1080 主機縮圖縮小一半**：支援一鍵 Wi-Fi 下載全部 29 台主機官方縮圖，點擊主機卡片相機圖示或長按即可修改，且 Win11 1080p 改為 8 欄精簡卡片（長寬各縮小約一半）。
-6. **保留 v2.4.1 完整功能**：Wi-Fi 一鍵下載全部遊戲縮圖、修改實際 ROM 檔名、電腦 ⇄ 手機整個資料夾批次 Wi-Fi 互傳與新手免安裝 `build_win11.bat`（自動抓 `v2.4.1`）。
+1. **徹底修復手機與電腦「免費開源遊戲」個別／一鍵下載失敗**：加入實際檔案寫入測試，當 Android 11–16 分區儲存（如 `/storage/emulated/0/PonyEmu/Roms`）或 Windows 自訂資料夾無寫入權限時自動回退至 App 內建空間；同時加入 3 次自動重試、30 秒逾時保護、`Accept-Encoding: identity` 修正進度條容量顯示，以及獨立暫存檔安全替換機制。
+2. **修復繁體中文 Windows 11（CP950）核心與 ROM 中文路徑載入失敗**：原生引擎 `libretro_host.dll` 全面升級為 UTF-16 Unicode（`LoadLibraryExW`/`LoadLibraryW`、`std::filesystem::path` 與 `GetShortPathNameW` 8.3 短路徑轉換），解決 Windows 使用者名稱或資料夾含中文字時無法載入 `.dll` 核心與讀取 ROM／存檔的問題。
+3. **保留 v2.4.1 / v2.4.0 完整功能**：Wi-Fi 傳檔分區儲存自動回退與防休眠、Android 螢幕直立鎖定時橫放自動轉橫屏、Android Chrome Custom Tabs OAuth 登入修復、Win11 執行檔人工確認過濾、一鍵移除全部遊戲／核心、全部主機縮圖下載，以及新手免安裝 `build_win11.bat`（自動抓 `v2.4.2`）。
 
 ---
 
@@ -59,7 +56,7 @@
 ## Windows 11 電腦版新手執行教學（`build_win11.bat`）
 
 ### 新手免安裝開發工具（直接執行雲端編譯版 EXE）
-1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.1-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.1` 下載、解壓並啟動！
+1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.2-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.2` 下載、解壓並啟動！
 2. 之後只要把整個 `dist_win11`（或解壓後的資料夾）複製到另外 3 台 Win11 電腦，即可全部免安裝直接執行。
 
 ### 進階本機編譯（若您電腦已安裝 Flutter 與 Visual Studio 2022 C++）
