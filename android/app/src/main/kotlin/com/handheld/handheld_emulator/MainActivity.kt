@@ -32,7 +32,12 @@ class MainActivity : FlutterActivity() {
     private var currentOrientationMode: String = "autoSensor"
     private var gamepadEventSink: EventChannel.EventSink? = null
     private var gamepadCaptureEnabled: Boolean = false
-    private val axisButtonStates = mutableMapOf<String, Boolean>()
+    // Per-device state (keyed by MotionEvent/KeyEvent deviceId) so one controller's
+    // neutral/release event can never cancel a button held on another controller.
+    private val keyButtonStates = mutableMapOf<Int, MutableMap<String, Boolean>>()
+    private val axisButtonStates = mutableMapOf<Int, MutableMap<String, Boolean>>()
+    private val stickStates = mutableMapOf<Int, IntArray>()
+    private val deviceNames = mutableMapOf<Int, String>()
 
     override fun onResume() {
         super.onResume()
@@ -41,17 +46,66 @@ class MainActivity : FlutterActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (axisButtonStates.isNotEmpty()) {
-            val held = axisButtonStates.filterValues { it }.keys.toList()
-            axisButtonStates.clear()
-            for (btn in held) {
-                emitGamepadEvent(
-                    button = btn,
-                    down = false,
-                    keyCode = -1,
-                    label = "AXIS_${btn.uppercase()}_RELEASE",
-                    deviceName = "Gamepad"
-                )
+        releaseAllGamepadState()
+    }
+
+    /** True when any device currently holds [button] (digital key or digital axis/hat). */
+    private fun isButtonHeldByAnyDevice(button: String): Boolean {
+        for (m in keyButtonStates.values) if (m[button] == true) return true
+        for (m in axisButtonStates.values) if (m[button] == true) return true
+        return false
+    }
+
+    /**
+     * Updates one device's state for [button] in [store] and emits a button event only when
+     * the aggregated (any-device) state of the button actually changes.
+     */
+    private fun updateButtonState(
+        store: MutableMap<Int, MutableMap<String, Boolean>>,
+        deviceId: Int,
+        button: String,
+        pressed: Boolean,
+        keyCode: Int,
+        label: String,
+        deviceName: String
+    ) {
+        val before = isButtonHeldByAnyDevice(button)
+        val perDevice = store.getOrPut(deviceId) { mutableMapOf() }
+        if (pressed) perDevice[button] = true else perDevice.remove(button)
+        if (perDevice.isEmpty()) store.remove(deviceId)
+        val after = isButtonHeldByAnyDevice(button)
+        if (before != after) {
+            emitGamepadEvent(
+                button = button,
+                down = after,
+                keyCode = keyCode,
+                label = label,
+                deviceName = deviceName
+            )
+        }
+    }
+
+    private fun releaseAllGamepadState() {
+        val held = mutableSetOf<String>()
+        for (m in keyButtonStates.values) held.addAll(m.filterValues { it }.keys)
+        for (m in axisButtonStates.values) held.addAll(m.filterValues { it }.keys)
+        val hadSticks = stickStates.values.any { s -> s.any { it != 0 } }
+        keyButtonStates.clear()
+        axisButtonStates.clear()
+        val stickDevices = stickStates.filterValues { s -> s.any { it != 0 } }.keys.toList()
+        stickStates.clear()
+        for (btn in held) {
+            emitGamepadEvent(
+                button = btn,
+                down = false,
+                keyCode = -1,
+                label = "RELEASE_${btn.uppercase()}",
+                deviceName = "Gamepad"
+            )
+        }
+        if (hadSticks) {
+            for (id in stickDevices) {
+                emitAnalogEvent(id, deviceNames[id] ?: "Gamepad", 0, 0, 0, 0)
             }
         }
     }
@@ -100,6 +154,7 @@ class MainActivity : FlutterActivity() {
         runOnUiThread {
             sink.success(
                 mapOf(
+                    "type" to "button",
                     "button" to button,
                     "down" to down,
                     "keyCode" to keyCode,
@@ -108,6 +163,40 @@ class MainActivity : FlutterActivity() {
                 )
             )
         }
+    }
+
+    private fun emitAnalogEvent(
+        deviceId: Int,
+        deviceName: String,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int
+    ) {
+        val sink = gamepadEventSink ?: return
+        runOnUiThread {
+            sink.success(
+                mapOf(
+                    "type" to "analog",
+                    "deviceId" to deviceId,
+                    "deviceName" to deviceName,
+                    "lx" to lx,
+                    "ly" to ly,
+                    "rx" to rx,
+                    "ry" to ry
+                )
+            )
+        }
+    }
+
+    /** Applies a 0.08 radial-free (per-axis) deadzone and rescales to -32767..32767. */
+    private fun scaleAxis(value: Float): Int {
+        val dz = 0.08f
+        val mag = kotlin.math.abs(value)
+        if (mag <= dz) return 0
+        val scaled = ((mag - dz) / (1f - dz)).coerceIn(0f, 1f)
+        val out = (scaled * 32767f).toInt()
+        return if (value < 0f) -out else out
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -119,12 +208,16 @@ class MainActivity : FlutterActivity() {
             val isDown = event.action == KeyEvent.ACTION_DOWN
             val isUp = event.action == KeyEvent.ACTION_UP
             if ((isDown && event.repeatCount == 0) || isUp) {
-                emitGamepadEvent(
+                val devName = event.device?.name ?: "Gamepad"
+                deviceNames[event.deviceId] = devName
+                updateButtonState(
+                    store = keyButtonStates,
+                    deviceId = event.deviceId,
                     button = mapped,
-                    down = isDown,
+                    pressed = isDown,
                     keyCode = event.keyCode,
                     label = KeyEvent.keyCodeToString(event.keyCode),
-                    deviceName = event.device?.name ?: "Gamepad"
+                    deviceName = devName
                 )
             }
             if (gamepadCaptureEnabled) {
@@ -139,11 +232,12 @@ class MainActivity : FlutterActivity() {
         val isJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
             (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
         if (isJoystick && event.action == MotionEvent.ACTION_MOVE) {
-            val devName = event.device?.name ?: "Gamepad"
+            val deviceId = event.deviceId
+            val dev = event.device
+            val devName = dev?.name ?: "Gamepad"
+            deviceNames[deviceId] = devName
             val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-            val stickX = event.getAxisValue(MotionEvent.AXIS_X)
-            val stickY = event.getAxisValue(MotionEvent.AXIS_Y)
             val lTrig = maxOf(
                 event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
                 event.getAxisValue(MotionEvent.AXIS_BRAKE)
@@ -153,30 +247,54 @@ class MainActivity : FlutterActivity() {
                 event.getAxisValue(MotionEvent.AXIS_GAS)
             )
 
+            // Digital buttons: hat + analog triggers only. Sticks are reported as analog
+            // events; the Dart side decides whether to derive a D-pad from the left stick.
             val updates = mapOf(
-                "left" to (hatX < -0.5f || stickX < -0.45f),
-                "right" to (hatX > 0.5f || stickX > 0.45f),
-                "up" to (hatY < -0.5f || stickY < -0.45f),
-                "down" to (hatY > 0.5f || stickY > 0.45f),
+                "left" to (hatX < -0.5f),
+                "right" to (hatX > 0.5f),
+                "up" to (hatY < -0.5f),
+                "down" to (hatY > 0.5f),
                 "l2" to (lTrig > 0.35f),
                 "r2" to (rTrig > 0.35f)
             )
-            var changed = false
             for ((btn, pressed) in updates) {
-                val prev = axisButtonStates[btn] ?: false
+                val prev = axisButtonStates[deviceId]?.get(btn) ?: false
                 if (prev != pressed) {
-                    axisButtonStates[btn] = pressed
-                    changed = true
-                    emitGamepadEvent(
+                    updateButtonState(
+                        store = axisButtonStates,
+                        deviceId = deviceId,
                         button = btn,
-                        down = pressed,
+                        pressed = pressed,
                         keyCode = -1,
                         label = "AXIS_${btn.uppercase()}",
                         deviceName = devName
                     )
                 }
             }
-            if (gamepadCaptureEnabled && changed) {
+
+            // Analog sticks. Right stick is AXIS_Z/AXIS_RZ on standard Android mappings
+            // (Logitech F310, Xbox, DualShock 4...); fall back to AXIS_RX/AXIS_RY when the
+            // device does not expose Z/RZ but exposes RX/RY.
+            val hasZ = dev?.getMotionRange(MotionEvent.AXIS_Z, event.source) != null &&
+                dev.getMotionRange(MotionEvent.AXIS_RZ, event.source) != null
+            val hasRxRy = dev?.getMotionRange(MotionEvent.AXIS_RX, event.source) != null &&
+                dev.getMotionRange(MotionEvent.AXIS_RY, event.source) != null
+            val useRxRy = !hasZ && hasRxRy
+            val rawRx = event.getAxisValue(if (useRxRy) MotionEvent.AXIS_RX else MotionEvent.AXIS_Z)
+            val rawRy = event.getAxisValue(if (useRxRy) MotionEvent.AXIS_RY else MotionEvent.AXIS_RZ)
+            val cur = intArrayOf(
+                scaleAxis(event.getAxisValue(MotionEvent.AXIS_X)),
+                scaleAxis(event.getAxisValue(MotionEvent.AXIS_Y)),
+                scaleAxis(rawRx),
+                scaleAxis(rawRy)
+            )
+            val prevSticks = stickStates[deviceId] ?: IntArray(4)
+            if (!cur.contentEquals(prevSticks)) {
+                if (cur.all { it == 0 }) stickStates.remove(deviceId) else stickStates[deviceId] = cur
+                emitAnalogEvent(deviceId, devName, cur[0], cur[1], cur[2], cur[3])
+            }
+
+            if (gamepadCaptureEnabled) {
                 return true
             }
         }
@@ -191,12 +309,16 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     gamepadEventSink = events
+                    keyButtonStates.clear()
                     axisButtonStates.clear()
+                    stickStates.clear()
                 }
 
                 override fun onCancel(arguments: Any?) {
                     gamepadEventSink = null
+                    keyButtonStates.clear()
                     axisButtonStates.clear()
+                    stickStates.clear()
                 }
             })
 
@@ -206,7 +328,7 @@ class MainActivity : FlutterActivity() {
                     "setGamepadCapture" -> {
                         gamepadCaptureEnabled = call.argument<Boolean>("enabled") ?: false
                         if (!gamepadCaptureEnabled) {
-                            axisButtonStates.clear()
+                            releaseAllGamepadState()
                         }
                         result.success(true)
                     }
@@ -356,6 +478,48 @@ class MainActivity : FlutterActivity() {
                         val apkFile = File(filePath)
                         if (!apkFile.exists()) {
                             result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        // Verify the downloaded APK before handing it to the system installer:
+                        // it must parse, carry a signing certificate, and (when the caller knows
+                        // which runtime it expects) match the expected package name.
+                        val expectedPackage = call.argument<String>("expectedPackage")
+                        val archiveInfo = try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                packageManager.getPackageArchiveInfo(
+                                    apkFile.absolutePath,
+                                    PackageManager.GET_SIGNING_CERTIFICATES
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                packageManager.getPackageArchiveInfo(
+                                    apkFile.absolutePath,
+                                    PackageManager.GET_SIGNATURES
+                                )
+                            }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val hasSigner = archiveInfo != null && (
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val si = archiveInfo.signingInfo
+                                si != null && (
+                                    if (si.hasMultipleSigners()) si.apkContentsSigners.isNotEmpty()
+                                    else si.signingCertificateHistory?.isNotEmpty() == true
+                                )
+                            } else {
+                                @Suppress("DEPRECATION")
+                                archiveInfo.signatures?.isNotEmpty() == true
+                            }
+                        )
+                        if (archiveInfo == null || !hasSigner ||
+                            (!expectedPackage.isNullOrBlank() && archiveInfo.packageName != expectedPackage)
+                        ) {
+                            result.error(
+                                "APK_VERIFY_FAILED",
+                                "APK 驗證失敗：檔案損毀、未簽章或套件名稱不符（預期 ${expectedPackage ?: "任意"}，實際 ${archiveInfo?.packageName}）",
+                                null
+                            )
                             return@setMethodCallHandler
                         }
                         try {

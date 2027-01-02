@@ -1,14 +1,20 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/services.dart' show appFlavor;
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../models/console_system.dart';
 
-/// Build-time flag: set `--dart-define=GOOGLE_PLAY_BUILD=true` when building
-/// the Google Play Store AAB so runtime native .so downloading is disabled.
+/// True for the Google Play distribution. Runtime native .so downloading is disabled there.
+///
+/// Bound to the Android product flavor: `flutter build ... --flavor play` automatically sets
+/// `FLUTTER_APP_FLAVOR=play`, so forgetting `--dart-define=GOOGLE_PLAY_BUILD=true` can no longer
+/// leave a Play build with core downloading enabled. The explicit define still works too.
 const bool kGooglePlayBuild =
-    bool.fromEnvironment('GOOGLE_PLAY_BUILD', defaultValue: false);
+    bool.fromEnvironment('GOOGLE_PLAY_BUILD', defaultValue: false) || appFlavor == 'play';
 
 class CoreDownloadResult {
   const CoreDownloadResult({
@@ -78,6 +84,7 @@ class CoreDownloadService {
   /// Supports both official Libretro Buildbot cores and official GitHub Release PC cores
   /// (Wine + Box64 + DXVK / DXVK Vulkan layer).
   static String? buildOfficialCoreUrl(CoreSpec core) {
+    if (kGooglePlayBuild) return null;
     if (isCoreBlocked(core.id)) return null;
     if (!core.supportsOnlineDownload) return null;
     if (core.directDownloadUrl != null && core.directDownloadUrl!.isNotEmpty) {
@@ -101,6 +108,78 @@ class CoreDownloadService {
   /// Convenience helper for a console's default recommended core.
   static String? buildOfficialUrl(ConsoleSystem sys) =>
       buildOfficialCoreUrl(sys.defaultCore);
+
+  /// Optional pinned SHA-256 (lowercase hex) of the extracted core file, keyed by file name
+  /// (e.g. `snes9x_libretro_android.so`). Empty by default: Libretro buildbot `nightly/latest`
+  /// URLs are floating, so hashes can only be pinned for a specific reviewed build. When an entry
+  /// exists, a mismatching download is refused.
+  static const Map<String, String> pinnedCoreSha256 = {};
+
+  /// Validates that [bytes] is a native library for the current platform
+  /// (ELF aarch64/x86_64 on Android/Linux, PE x86_64 on Windows). Returns an error or null.
+  static String? validateNativeLibrary(List<int> bytes, String fileName) {
+    if (bytes.length < 64) return '核心檔案過小或已損毀';
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.so')) {
+      if (bytes[0] != 0x7F || bytes[1] != 0x45 || bytes[2] != 0x4C || bytes[3] != 0x46) {
+        return '不是有效的 ELF 核心檔（檔頭不符）';
+      }
+      final machine = bytes[18] | (bytes[19] << 8);
+      const aarch64 = 183, x8664 = 62;
+      if (machine != aarch64 && machine != x8664) {
+        return '核心 CPU 架構不受支援（e_machine=$machine）';
+      }
+      if (Platform.isAndroid) {
+        final expectX64 = Platform.version.toLowerCase().contains('x64');
+        if (machine != (expectX64 ? x8664 : aarch64)) {
+          return '核心 CPU 架構與此裝置不符（e_machine=$machine）';
+        }
+      }
+      return null;
+    }
+    if (lower.endsWith('.dll')) {
+      if (bytes[0] != 0x4D || bytes[1] != 0x5A) return '不是有效的 PE/DLL 核心檔（檔頭不符）';
+      final peOff = bytes[60] | (bytes[61] << 8) | (bytes[62] << 16) | (bytes[63] << 24);
+      if (peOff < 0 || peOff + 6 > bytes.length) return 'PE 標頭位置異常';
+      if (bytes[peOff] != 0x50 || bytes[peOff + 1] != 0x45) return 'PE 簽章不符';
+      final machine = bytes[peOff + 4] | (bytes[peOff + 5] << 8);
+      if (machine != 0x8664) return 'DLL 不是 x64 版本（machine=0x${machine.toRadixString(16)}）';
+      return null;
+    }
+    return null;
+  }
+
+  /// Trust-on-first-use hash ledger stored next to the cores. Returns a human readable note when
+  /// the same core file was previously installed with a different hash (nightly update, or
+  /// tampering), and records the new hash. Never throws.
+  static Future<String?> recordCoreHash(Directory coresDir, String fileName, List<int> bytes) async {
+    try {
+      final digest = crypto.sha256.convert(bytes).toString();
+      final pinned = pinnedCoreSha256[fileName];
+      if (pinned != null && pinned.toLowerCase() != digest) {
+        return 'PIN_MISMATCH:$digest';
+      }
+      final ledger = File(p.join(coresDir.path, '.he_core_hashes.json'));
+      Map<String, dynamic> data = {};
+      if (await ledger.exists()) {
+        try {
+          data = (jsonDecode(await ledger.readAsString()) as Map).cast<String, dynamic>();
+        } catch (_) {}
+      }
+      final prev = data[fileName] as Map?;
+      final prevHash = prev?['sha256'] as String?;
+      data[fileName] = {
+        'sha256': digest,
+        'recordedAt': DateTime.now().toUtc().toIso8601String(),
+        if (prevHash != null && prevHash != digest) 'previousSha256': prevHash,
+      };
+      await ledger.writeAsString(jsonEncode(data), flush: true);
+      if (prevHash != null && prevHash != digest) {
+        return '此核心與上次安裝版本的 SHA-256 不同（可能是 nightly 更新）：${digest.substring(0, 12)}…';
+      }
+    } catch (_) {}
+    return null;
+  }
 
   /// Manually downloads and extracts an official open-source [CoreSpec]
   /// into app-private internal storage.
@@ -283,10 +362,27 @@ class CoreDownloadService {
         final archive = ZipDecoder().decodeBytes(chunks);
 
         File? extracted;
+        String? coreHashNote;
         for (final item in archive) {
           if (!item.isFile) continue;
           final lower = item.name.toLowerCase();
           if (lower.endsWith('.so') || lower.endsWith('.dll')) {
+            final contentBytes = item.content as List<int>;
+            final invalid = validateNativeLibrary(contentBytes, item.name);
+            if (invalid != null) {
+              return CoreDownloadResult(
+                ok: false,
+                message: '已拒絕安裝「${core.displayName}」：$invalid',
+              );
+            }
+            final hashNote = await recordCoreHash(coresDir, p.basename(item.name), contentBytes);
+            if (hashNote != null && hashNote.startsWith('PIN_MISMATCH:')) {
+              return CoreDownloadResult(
+                ok: false,
+                message: '已拒絕安裝「${core.displayName}」：SHA-256 與內建釘選值不符（${hashNote.substring(13, 25)}…）',
+              );
+            }
+            coreHashNote = hashNote;
             final outPath = p.join(coresDir.path, p.basename(item.name));
             final outFile = File(outPath);
             final tmpOut = File('$outPath.part_${DateTime.now().microsecondsSinceEpoch}');
@@ -315,7 +411,8 @@ class CoreDownloadService {
         onProgress?.call(1.0, '核心下載完成');
         return CoreDownloadResult(
           ok: true,
-          message: '已成功下載合規核心：${core.displayName} (${p.basename(extracted.path)})',
+          message: '已成功下載合規核心：${core.displayName} (${p.basename(extracted.path)})'
+              '${coreHashNote != null ? '\n$coreHashNote' : ''}',
           extractedCoreFile: extracted,
         );
       } catch (e) {

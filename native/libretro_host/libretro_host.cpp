@@ -61,10 +61,15 @@ std::string utf8_to_core_path(const char *utf8) {
   wchar_t short_buf[4096];
   const DWORD short_len = GetShortPathNameW(wide.c_str(), short_buf, 4096);
   const std::wstring &chosen = (short_len > 0 && short_len < 4096) ? std::wstring(short_buf, short_len) : wide;
-  const int ansi_len = WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, nullptr, 0, nullptr, nullptr);
-  if (ansi_len <= 1) return std::string(utf8);
+  // If the active ANSI codepage cannot represent a character it would be silently replaced
+  // by '?', producing a wrong path. Detect that and keep the original UTF-8 instead.
+  BOOL used_default = FALSE;
+  const int ansi_len = WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, nullptr, 0, nullptr, &used_default);
+  if (ansi_len <= 1 || used_default) return std::string(utf8);
   std::string ansi(static_cast<size_t>(ansi_len - 1), '\0');
-  WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, ansi.data(), ansi_len, nullptr, nullptr);
+  used_default = FALSE;
+  WideCharToMultiByte(CP_ACP, 0, chosen.c_str(), -1, ansi.data(), ansi_len, nullptr, &used_default);
+  if (used_default) return std::string(utf8);
   return ansi;
 }
 
@@ -515,12 +520,34 @@ struct HostState {
   int32_t rewind_max_slots = 120;
   int32_t rewind_frame_counter = 0;
   std::deque<std::vector<uint8_t>> rewind_ring;
+  // Total-memory budget for the rewind ring (snapshots can be up to 16 MiB each).
+#ifdef __ANDROID__
+  size_t rewind_max_bytes = 64u * 1024u * 1024u;
+#else
+  size_t rewind_max_bytes = 128u * 1024u * 1024u;
+#endif
+  size_t rewind_total_bytes = 0;
+  bool colon_synthesized_shift = false;
 
   // ROM memory buffer (retained if core does not require fullpath)
   std::vector<uint8_t> rom_buffer;
 };
 
 HostState g_host;
+
+void rewind_clear_locked() {
+  g_host.rewind_ring.clear();
+  g_host.rewind_total_bytes = 0;
+}
+
+void rewind_evict_locked() {
+  while (!g_host.rewind_ring.empty() &&
+         (static_cast<int32_t>(g_host.rewind_ring.size()) > g_host.rewind_max_slots ||
+          g_host.rewind_total_bytes > g_host.rewind_max_bytes)) {
+    g_host.rewind_total_bytes -= std::min(g_host.rewind_total_bytes, g_host.rewind_ring.front().size());
+    g_host.rewind_ring.pop_front();
+  }
+}
 
 void *load_symbol(he_dl_handle lib, const char *name) {
 #ifdef _WIN32
@@ -538,7 +565,7 @@ bool apply_ips_patch(std::vector<uint8_t> &rom, const std::vector<uint8_t> &ips)
   size_t pos = 5;
   while (pos + 3 <= ips.size()) {
     if (std::memcmp(ips.data() + pos, "EOF", 3) == 0) {
-      return true;
+      return true;  // only an explicit EOF marker makes the patch valid
     }
     uint32_t offset = (static_cast<uint32_t>(ips[pos]) << 16) |
                       (static_cast<uint32_t>(ips[pos + 1]) << 8) |
@@ -562,7 +589,7 @@ bool apply_ips_patch(std::vector<uint8_t> &rom, const std::vector<uint8_t> &ips)
       pos += size;
     }
   }
-  return true;
+  return false;  // ran off the end without an EOF marker: truncated / corrupted patch
 }
 
 void core_log_cb(enum retro_log_level /*level*/, const char * /*fmt*/, ...) {
@@ -907,6 +934,7 @@ void clear_keyboard_state_locked() {
   g_host.key_hold_frames.clear();
   g_host.key_release_pending.clear();
   g_host.key_repress_pending.clear();
+  g_host.colon_synthesized_shift = false;
 }
 
 void enqueue_single_key_locked(bool down, uint32_t retro_keycode, uint32_t character) {
@@ -960,23 +988,16 @@ void flush_keyboard_before_run_locked() {
 }
 
 void tick_keyboard_after_run_locked() {
-  // 1. Trigger any deferred Tap-2 re-press AFTER a full retro_run() has processed KEY_UP.
-  for (auto &rp : g_host.key_repress_pending) {
-    const uint32_t keycode = rp.first;
-    if (rp.second.pending && !g_host.key_down[keycode]) {
-      const uint32_t ch = rp.second.character;
-      const bool already_released = rp.second.released;
-      rp.second = {};
-      g_host.key_down[keycode] = true;
-      g_host.key_hold_frames[keycode] = 4;
-      g_host.key_release_pending[keycode] = already_released;
-      g_host.key_event_queue.push_back(
-          {true, keycode, ch, current_key_modifiers_locked()});
-    }
+  // Keys whose Tap-1 KEY_UP was already delivered BEFORE this frame ran are ready for Tap-2.
+  // Capturing them now guarantees a full retro_run() between KEY_UP and Tap-2 KEY_DOWN.
+  std::vector<uint32_t> repress_ready;
+  for (const auto &rp : g_host.key_repress_pending) {
+    if (!rp.second.pending) continue;
+    auto kd = g_host.key_down.find(rp.first);
+    if (kd == g_host.key_down.end() || !kd->second) repress_ready.push_back(rp.first);
   }
 
-  // 2. Count down active key hold windows and emit KEY_UP cleanly once elapsed.
-  if (g_host.key_hold_frames.empty()) return;
+  // Count down active key hold windows and emit KEY_UP cleanly once elapsed.
   std::vector<uint32_t> to_release;
   for (auto &kv : g_host.key_hold_frames) {
     if (kv.second > 0) {
@@ -991,6 +1012,20 @@ void tick_keyboard_after_run_locked() {
     g_host.key_down[keycode] = false;
     g_host.key_event_queue.push_back(
         {false, keycode, 0, current_key_modifiers_locked()});
+  }
+
+  // Tap-2 is armed AFTER the countdown so it keeps its full 4-frame hold window.
+  for (uint32_t keycode : repress_ready) {
+    auto &rp = g_host.key_repress_pending[keycode];
+    if (!rp.pending || g_host.key_down[keycode]) continue;
+    const uint32_t ch = rp.character;
+    const bool already_released = rp.released;
+    rp = {};
+    g_host.key_down[keycode] = true;
+    g_host.key_hold_frames[keycode] = 4;
+    g_host.key_release_pending[keycode] = already_released;
+    g_host.key_event_queue.push_back(
+        {true, keycode, ch, current_key_modifiers_locked()});
   }
 }
 
@@ -1184,7 +1219,7 @@ HE_API void he_core_unload(void) {
 #endif
     g_host.lib = nullptr;
   }
-  g_host.rewind_ring.clear();
+  rewind_clear_locked();
   g_host.audio_fifo.clear();
   g_host.rom_buffer.clear();
   clear_keyboard_state_locked();
@@ -1221,7 +1256,7 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
     g_host.retro_get_system_av_info(&g_host.av_info);
     g_host.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     g_host.game_loaded = true;
-    g_host.rewind_ring.clear();
+    rewind_clear_locked();
     g_host.audio_fifo.clear();
     g_host.audio_engine.start(
         g_host.av_info.timing.sample_rate > 1000.0 ? g_host.av_info.timing.sample_rate : 44100.0);
@@ -1250,15 +1285,29 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
 
     if (ips_patch_path && ips_patch_path[0]) {
       std::ifstream pf = open_utf8_ifstream(ips_patch_path, std::ios::binary | std::ios::ate);
-      if (pf.is_open()) {
-        auto psz = pf.tellg();
-        if (psz > 0) {
-          std::vector<uint8_t> ips(static_cast<size_t>(psz));
-          pf.seekg(0, std::ios::beg);
-          pf.read(reinterpret_cast<char *>(ips.data()), psz);
-          apply_ips_patch(g_host.rom_buffer, ips);
-        }
+      if (!pf.is_open()) {
+        g_host.last_error = "Failed to open IPS patch file";
+        return -5;
       }
+      auto psz = pf.tellg();
+      if (psz <= 0) {
+        g_host.last_error = "IPS patch file is empty";
+        return -5;
+      }
+      std::vector<uint8_t> ips(static_cast<size_t>(psz));
+      pf.seekg(0, std::ios::beg);
+      pf.read(reinterpret_cast<char *>(ips.data()), psz);
+      if (!pf) {
+        g_host.last_error = "Failed to read IPS patch file";
+        return -5;
+      }
+      // Patch a copy; the original ROM buffer is only replaced when the whole patch is valid.
+      std::vector<uint8_t> patched = g_host.rom_buffer;
+      if (!apply_ips_patch(patched, ips)) {
+        g_host.last_error = "IPS patch is invalid or corrupted (missing EOF marker)";
+        return -5;
+      }
+      g_host.rom_buffer.swap(patched);
     }
 
     info.data = g_host.rom_buffer.data();
@@ -1273,7 +1322,7 @@ HE_API int32_t he_game_load(const char *rom_path, const char *ips_patch_path) {
   g_host.retro_get_system_av_info(&g_host.av_info);
   g_host.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
   g_host.game_loaded = true;
-  g_host.rewind_ring.clear();
+  rewind_clear_locked();
   g_host.audio_fifo.clear();
   g_host.audio_engine.start(
       g_host.av_info.timing.sample_rate > 1000.0 ? g_host.av_info.timing.sample_rate : 44100.0);
@@ -1290,7 +1339,7 @@ HE_API void he_game_unload(void) {
     g_host.retro_unload_game();
     g_host.game_loaded = false;
   }
-  g_host.rewind_ring.clear();
+  rewind_clear_locked();
   g_host.audio_fifo.clear();
 }
 
@@ -1332,10 +1381,9 @@ HE_API void he_run_frame(void) {
       if (sz > 0 && sz <= 16 * 1024 * 1024) {
         std::vector<uint8_t> snap(sz);
         if (g_host.retro_serialize(snap.data(), sz)) {
+          g_host.rewind_total_bytes += snap.size();
           g_host.rewind_ring.push_back(std::move(snap));
-          while (static_cast<int32_t>(g_host.rewind_ring.size()) > g_host.rewind_max_slots) {
-            g_host.rewind_ring.pop_front();
-          }
+          rewind_evict_locked();
         }
       }
     }
@@ -1390,6 +1438,25 @@ HE_API void he_input_set_analog(int32_t port, int32_t stick_index, int16_t x, in
   }
 }
 
+HE_API void he_input_clear_keyboard(void) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
+  // Emit KEY_UP for every key the core still believes is held, then drop all pending state.
+  if (g_host.keyboard_cb) {
+    for (const auto &kv : g_host.key_down) {
+      if (kv.second) g_host.keyboard_cb(false, kv.first, 0, 0);
+    }
+  }
+  clear_keyboard_state_locked();
+}
+
+HE_API void he_input_set_controller_device(int32_t port, uint32_t device) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
+  if (port < 0 || port >= 4) return;
+  if (g_host.core_loaded && g_host.retro_set_controller_port_device) {
+    g_host.retro_set_controller_port_device(static_cast<unsigned>(port), device);
+  }
+}
+
 HE_API void he_input_set_pointer(int16_t x, int16_t y, int32_t pressed) {
   g_host.pointer_x = x;
   g_host.pointer_y = y;
@@ -1403,11 +1470,18 @@ HE_API void he_input_send_key(int32_t down, uint32_t retro_keycode,
   // Colon (58) is not mapped in DOSBox-Pure's US scancode table; synthesize Shift + ';'(59).
   if (retro_keycode == 58) {
     if (pressed) {
-      enqueue_single_key_locked(true, 304, 0);
+      // Only synthesize Shift if it is not already held (e.g. sticky SHFT on the virtual keyboard).
+      if (!g_host.key_down[304]) {
+        enqueue_single_key_locked(true, 304, 0);
+        g_host.colon_synthesized_shift = true;
+      }
       enqueue_single_key_locked(true, 59, 58);
     } else {
       enqueue_single_key_locked(false, 59, 0);
-      enqueue_single_key_locked(false, 304, 0);
+      if (g_host.colon_synthesized_shift) {
+        enqueue_single_key_locked(false, 304, 0);
+        g_host.colon_synthesized_shift = false;
+      }
     }
     return;
   }
@@ -1422,6 +1496,59 @@ HE_API void he_input_set_mouse(int16_t dx, int16_t dy, int32_t left,
   if (left >= 0) g_host.mouse_left = left;
   if (right >= 0) g_host.mouse_right = right;
   if (middle >= 0) g_host.mouse_middle = middle;
+}
+
+HE_API int32_t he_xinput_poll_state(int32_t port, uint32_t *out_mask, int16_t *out_lx,
+                                    int16_t *out_ly, int16_t *out_rx, int16_t *out_ry) {
+  if (out_mask) *out_mask = 0;
+  if (out_lx) *out_lx = 0;
+  if (out_ly) *out_ly = 0;
+  if (out_rx) *out_rx = 0;
+  if (out_ry) *out_ry = 0;
+#ifdef _WIN32
+  if (port < 0 || port >= 4) return 0;
+  FnXInputGetState get_state = resolve_xinput_get_state();
+  if (!get_state) return 0;
+  HeXInputState st{};
+  if (get_state(static_cast<DWORD>(port), &st) != ERROR_SUCCESS) return 0;
+  auto axis = [](SHORT v, bool invert) -> int16_t {
+    int32_t x = v;
+    if (x > -4000 && x < 4000) return 0;
+    if (invert) x = -x;
+    if (x > 32767) x = 32767;
+    if (x < -32767) x = -32767;
+    return static_cast<int16_t>(x);
+  };
+  if (out_lx) *out_lx = axis(st.Gamepad.sThumbLX, false);
+  if (out_ly) *out_ly = axis(st.Gamepad.sThumbLY, true);   // Libretro Y is down-positive
+  if (out_rx) *out_rx = axis(st.Gamepad.sThumbRX, false);
+  if (out_ry) *out_ry = axis(st.Gamepad.sThumbRY, true);
+  if (out_mask) {
+    const WORD b = st.Gamepad.wButtons;
+    uint32_t mask = 0;
+    if (b & 0x0001) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_UP);
+    if (b & 0x0002) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
+    if (b & 0x0004) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
+    if (b & 0x0008) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+    if (b & 0x0010) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_START);
+    if (b & 0x0020) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_SELECT);
+    if (b & 0x0040) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L3);
+    if (b & 0x0080) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R3);
+    if (b & 0x0100) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L);
+    if (b & 0x0200) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R);
+    if (b & 0x1000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_A);
+    if (b & 0x2000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_B);
+    if (b & 0x4000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_X);
+    if (b & 0x8000) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_Y);
+    if (st.Gamepad.bLeftTrigger > 30) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_L2);
+    if (st.Gamepad.bRightTrigger > 30) mask |= (1u << RETRO_DEVICE_ID_JOYPAD_R2);
+    *out_mask = mask;
+  }
+  return 1;
+#else
+  (void)port;
+  return 0;
+#endif
 }
 
 HE_API uint32_t he_xinput_poll_mask(int32_t port) {
@@ -1466,7 +1593,10 @@ HE_API int32_t he_state_save_to_file(const char *state_path) {
   std::ofstream out = open_utf8_ofstream(state_path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) return -4;
   out.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(sz));
-  return out.good() ? 0 : -5;
+  out.flush();
+  const bool write_ok = out.good();
+  out.close();
+  return (write_ok && !out.fail()) ? 0 : -5;
 }
 
 HE_API int32_t he_state_load_from_file(const char *state_path) {
@@ -1491,7 +1621,10 @@ HE_API int32_t he_sram_save_to_file(const char *sram_path) {
   std::ofstream out = open_utf8_ofstream(sram_path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) return -2;
   out.write(reinterpret_cast<const char *>(ptr), static_cast<std::streamsize>(sz));
-  return out.good() ? 0 : -3;
+  out.flush();
+  const bool write_ok = out.good();
+  out.close();
+  return (write_ok && !out.fail()) ? 0 : -3;
 }
 
 HE_API int32_t he_sram_load_from_file(const char *sram_path) {
@@ -1502,7 +1635,9 @@ HE_API int32_t he_sram_load_from_file(const char *sram_path) {
   if (!ptr || sz == 0) return 1;
   std::ifstream in = open_utf8_ifstream(sram_path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) return -2;
-  auto file_sz = static_cast<size_t>(in.tellg());
+  const auto end_pos = in.tellg();
+  if (end_pos <= 0) return -3;  // tellg() == -1 on failure; empty file has nothing to load
+  auto file_sz = static_cast<size_t>(end_pos);
   in.seekg(0, std::ios::beg);
   size_t to_read = std::min(sz, file_sz);
   in.read(reinterpret_cast<char *>(ptr), static_cast<std::streamsize>(to_read));
@@ -1514,8 +1649,17 @@ HE_API void he_rewind_configure(int32_t enabled, int32_t max_slots) {
   g_host.rewind_enabled = enabled != 0;
   g_host.rewind_max_slots = std::max(10, std::min(600, max_slots));
   if (!g_host.rewind_enabled) {
-    g_host.rewind_ring.clear();
+    rewind_clear_locked();
+  } else {
+    rewind_evict_locked();
   }
+}
+
+HE_API void he_rewind_set_memory_limit_mb(int32_t max_mb) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
+  const int32_t mb = std::max(8, std::min(1024, max_mb));
+  g_host.rewind_max_bytes = static_cast<size_t>(mb) * 1024u * 1024u;
+  rewind_evict_locked();
 }
 
 HE_API int32_t he_rewind_step_back(void) {
@@ -1523,6 +1667,7 @@ HE_API int32_t he_rewind_step_back(void) {
   if (!g_host.game_loaded || g_host.rewind_ring.empty()) return -1;
   auto snap = std::move(g_host.rewind_ring.back());
   g_host.rewind_ring.pop_back();
+  g_host.rewind_total_bytes -= std::min(g_host.rewind_total_bytes, snap.size());
   return g_host.retro_unserialize(snap.data(), snap.size()) ? 0 : -2;
 }
 

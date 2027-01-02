@@ -1,4 +1,4 @@
-# 掌機模擬器 (Handheld Emulator) v2.4.6 繁體中文說明書
+# 掌機模擬器 (Handheld Emulator) v2.4.7 繁體中文說明書
 
 > **語言 / Language**：**繁體中文 (README.zh-TW.md)** | [English (README.md)](./README.md)
 
@@ -10,6 +10,16 @@
 - **本機＋Google 雲端硬碟雙份存檔**：支援免 OAuth ZIP 備份還原、免 OAuth 同步資料夾鏡像，以及 Google Drive API 直接同步。
 
 ---
+
+## v2.4.7 全面審查修復（承接 v2.4.6）
+
+- **DOS 存檔保護**：ZIP 快取不再因檔案大小改變而整包刪除；遊戲內 `.SAV/.DAT/.CFG` 進度保留，只補解壓缺少的檔案；長檔名／中文檔名自動建立 8.3 別名啟動。
+- **Wi-Fi 傳檔安全**：配對碼連續輸錯會暫時鎖定（HTTP 429，每 IP 5 次、全域 15 次、5 分鐘）；匿名請求不再延長閒置計時；大檔傳輸中不會被誤判閒置；拉取檔案遇同名先詢問（覆蓋此檔／全部覆蓋／略過），下載中斷不會破壞原檔。注意：區網傳檔為明文 HTTP，請只在可信任的 Wi-Fi 使用。
+- **多人聯網**：房主畫面顯示 6 位數配對碼，加入者必須輸入；訊息長度有上限，超限或錯誤次數過多會中斷連線。
+- **核心下載**：下載後檢查 ELF/PE 檔頭與 CPU 架構，記錄 SHA-256（首次信任；nightly 更新時提示雜湊已變更）；APK 安裝前驗證簽章與套件名稱。Google Play 版（`--flavor play`）自動停用執行期下載核心。
+- **帳號安全**：Google 雲端硬碟 token 與 client_secret 改存 Android Keystore／Windows DPAPI，並自動從舊明文設定搬移後刪除。
+- **手把與遊玩**：左右雙類比搖桿（PS1/N64/Saturn/PSP/DC 等）、多支手把互不干擾、切到背景／開選單自動放開所有按鍵、倒帶記憶體上限、IPS 修補檔需完整 EOF 才套用、存檔寫入失敗會回報錯誤、存檔以原子方式替換。
+- 授權：新增 `THIRD_PARTY_NOTICES.md`（列出各核心授權與 Non-commercial 標示）。
 
 ## v2.4.6 深度程式碼審查與完善亮點（承接 v2.4.5）
 
@@ -73,13 +83,13 @@
 ## Windows 11 電腦版新手執行教學（`build_win11.bat`）
 
 ### 新手免安裝開發工具（直接執行雲端編譯版 EXE）
-1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.6-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.6` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
+1. 下載雲端編譯好的免安裝壓縮包（`handheld-emu-v2.4.7-win11-x64.zip`）解壓縮後雙擊 `handheld_emulator.exe`；或只下載獨立版 `build_win11.bat` 雙擊，即會自動從 GitHub Release `v2.4.7` 下載、**校驗 SHA-256 完整性**、解壓至 `dist_win11` 並啟動！
 2. **VC++ 執行元件說明**：v2.4.3 起免安裝壓縮包已依微軟散布規定隨附官方 Visual C++ 2015–2022 x64 執行元件（`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`、`concrt140.dll`），可於乾淨的 Windows 11 電腦直接啟動；若極少數精簡版系統仍缺少系統元件，可安裝微軟官方 [Visual C++ 可轉散發套件 (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 3. 之後只要把整個 `dist_win11`（或解壓後的資料夾）複製到另外 3 台 Win11 電腦，即可全部免安裝直接執行。
 
-### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.6-src.zip`）
+### 進階本機編譯（需先取得原始碼 `handheld-emu-v2.4.7-src.zip`）
 1. 安裝 [Flutter SDK for Windows](https://docs.flutter.dev/get-started/install/windows)（解壓至 `C:\flutter`）與免費版 [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/)（勾選「使用 C++ 的桌面開發」）。
-2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.6-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
+2. 下載並解壓完整原始碼包 `handheld-emu-v2.4.7-src.zip`（須含 `lib/`、`android/`、`windows/`、`native/`、`pubspec.yaml`），於該資料夾雙擊 **`build_win11.bat`** 即可自動編譯出 `dist_win11\handheld_emulator.exe` 與原生立體聲 `libretro_host.dll`。
 
 ---
 

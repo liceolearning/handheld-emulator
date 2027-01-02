@@ -272,12 +272,15 @@ class PcTranslationService {
 
   /// Triggers Android's native system Package Installer for a downloaded open-source
   /// Wine + Box64 + DXVK core APK via FileProvider.
-  Future<bool> installDownloadedApk(File apkFile) async {
+  ///
+  /// The native side verifies the APK parses, is signed, and (when [expectedPackage] is given)
+  /// that its package name matches before the system installer is opened.
+  Future<bool> installDownloadedApk(File apkFile, {String? expectedPackage}) async {
     if (!Platform.isAndroid || !await apkFile.exists()) return false;
     try {
       final res = await _channel.invokeMethod<bool>(
         'installApk',
-        {'filePath': apkFile.path},
+        {'filePath': apkFile.path, 'expectedPackage': expectedPackage},
       );
       return res == true;
     } catch (_) {

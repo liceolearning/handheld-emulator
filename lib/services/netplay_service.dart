@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
@@ -51,12 +52,25 @@ class NetplayService extends ChangeNotifier {
   static const int defaultTcpPort = 55435;
   static const int discoveryUdpPort = 55436;
 
+  /// Hard limits: a peer can never make us buffer or decode unbounded data.
+  static const int maxPreAuthMessageChars = 512;
+  static const int maxControlMessageChars = 4096;
+  static const int maxStateMessageChars = 48 * 1024 * 1024; // base64 text (~36 MiB raw)
+  static const int maxStateBytes = 32 * 1024 * 1024;
+  static const Duration handshakeTimeout = Duration(seconds: 5);
+  static const int maxAuthFailuresPerIp = 5;
+  static const Duration authLockout = Duration(minutes: 5);
+
   NetplayRole role = NetplayRole.idle;
   String roomName = '掌機模擬器聯網房';
   String localNickname = '玩家';
   String activeGameTitle = '';
   String activeConsoleId = '';
   String activeRomHash = '';
+
+  /// 6-digit pairing code generated for the room the local device hosts.
+  /// A joiner must present it in the handshake; nothing is accepted before that.
+  String hostPairingCode = '';
   String? hostAddress;
   int tcpPort = defaultTcpPort;
   int assignedPort = 0; // 0 = 1P, 1 = 2P, 2 = 3P, 3 = 4P
@@ -76,6 +90,38 @@ class NetplayService extends ChangeNotifier {
   RawDatagramSocket? _udpSocket;
   Timer? _beaconTimer;
   int _lastSentLocalMask = -1;
+  final Map<String, int> _authFailures = {};
+  final Map<String, DateTime> _authLockedUntil = {};
+
+  static String _generatePairingCode() =>
+      (Random.secure().nextInt(900000) + 100000).toString();
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  bool _isLockedOut(String ip) {
+    final until = _authLockedUntil[ip];
+    if (until == null) return false;
+    if (DateTime.now().isBefore(until)) return true;
+    _authLockedUntil.remove(ip);
+    _authFailures.remove(ip);
+    return false;
+  }
+
+  void _recordAuthFailure(String ip) {
+    final n = (_authFailures[ip] ?? 0) + 1;
+    _authFailures[ip] = n;
+    if (n >= maxAuthFailuresPerIp) {
+      _authLockedUntil[ip] = DateTime.now().add(authLockout);
+      _addLog('配對碼連續錯誤，已暫時封鎖 $ip');
+    }
+  }
 
   bool get isConnected => role != NetplayRole.idle;
 
@@ -112,6 +158,9 @@ class NetplayService extends ChangeNotifier {
     activeConsoleId = consoleId;
     activeRomHash = romHash;
     tcpPort = port;
+    hostPairingCode = _generatePairingCode();
+    _authFailures.clear();
+    _authLockedUntil.clear();
 
     try {
       _server = await ServerSocket.bind(InternetAddress.anyIPv4, tcpPort, shared: true);
@@ -122,7 +171,7 @@ class NetplayService extends ChangeNotifier {
         ..clear()
         ..add(NetplayPeer(playerPort: 0, nickname: localNickname, address: hostAddress!));
       remoteJoypadMasks.clear();
-      statusMessage = '已建立聯網房間：$hostAddress:$tcpPort（等待 2P–4P 加入）';
+      statusMessage = '已建立聯網房間：$hostAddress:$tcpPort · 配對碼 $hostPairingCode（等待 2P–4P 加入）';
       _addLog('房間已啟動 ($hostAddress:$tcpPort)');
 
       _server!.listen(_handleIncomingClient, onError: (e) {
@@ -140,62 +189,140 @@ class NetplayService extends ChangeNotifier {
   }
 
   void _handleIncomingClient(Socket sock) {
-    int? slot;
-    for (var p = 1; p <= 3; p++) {
-      if (!_hostClients.containsKey(p)) {
-        slot = p;
-        break;
-      }
-    }
-    if (slot == null) {
-      sock.writeln(jsonEncode({'t': 'full', 'msg': '房間已滿（最多 4 人）'}));
-      sock.close();
+    final remoteAddr = sock.remoteAddress.address;
+    if (_isLockedOut(remoteAddr)) {
+      sock.destroy();
       return;
     }
-
     try {
       sock.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
 
-    final assignedSlot = slot;
-    _hostClients[assignedSlot] = sock;
-    final remoteAddr = sock.remoteAddress.address;
-    final peer = NetplayPeer(
-      playerPort: assignedSlot,
-      nickname: '玩家 ${assignedSlot + 1}P',
-      address: remoteAddr,
-    );
-    peers.add(peer);
-    _addLog('${peer.nickname} ($remoteAddr) 加入房間');
-    notifyListeners();
-
-    // Send welcome packet
-    _sendJson(sock, {
-      't': 'welcome',
-      'port': assignedSlot,
-      'room': roomName,
-      'gameTitle': activeGameTitle,
-      'consoleId': activeConsoleId,
-      'romHash': activeRomHash,
-    });
-    _broadcastPeerList();
-
+    var authed = false;
+    int? slot;
+    NetplayPeer? peer;
+    var closed = false;
     final buf = StringBuffer();
+
+    void kill() {
+      if (closed) return;
+      closed = true;
+      try {
+        sock.destroy();
+      } catch (_) {}
+    }
+
+    // The peer has a few seconds to present the pairing code, otherwise it is dropped.
+    final authTimer = Timer(handshakeTimeout, () {
+      if (!authed) {
+        _recordAuthFailure(remoteAddr);
+        kill();
+      }
+    });
+
+    void handleLine(String line) {
+      if (!authed) {
+        Map<String, dynamic>? msg;
+        try {
+          msg = jsonDecode(line) as Map<String, dynamic>;
+        } catch (_) {}
+        final code = msg?['code'];
+        if (msg == null ||
+            msg['t'] != 'hello' ||
+            code is! String ||
+            !_constantTimeEquals(code.trim(), hostPairingCode)) {
+          _recordAuthFailure(remoteAddr);
+          _sendJson(sock, {'t': 'denied', 'msg': '配對碼錯誤'});
+          kill();
+          return;
+        }
+        // Authenticated: allocate a seat.
+        int? free;
+        for (var p = 1; p <= 3; p++) {
+          if (!_hostClients.containsKey(p)) {
+            free = p;
+            break;
+          }
+        }
+        if (free == null) {
+          _sendJson(sock, {'t': 'full', 'msg': '房間已滿（最多 4 人）'});
+          kill();
+          return;
+        }
+        authed = true;
+        authTimer.cancel();
+        _authFailures.remove(remoteAddr);
+        slot = free;
+        _hostClients[free] = sock;
+        final nick = _cleanNick(msg['nick']) ?? '玩家 ${free + 1}P';
+        peer = NetplayPeer(playerPort: free, nickname: nick, address: remoteAddr);
+        peers.add(peer!);
+        _addLog('${peer!.nickname} ($remoteAddr) 加入房間');
+        notifyListeners();
+        _sendJson(sock, {
+          't': 'welcome',
+          'port': free,
+          'room': roomName,
+          'gameTitle': activeGameTitle,
+          'consoleId': activeConsoleId,
+          'romHash': activeRomHash,
+        });
+        _broadcastPeerList();
+        return;
+      }
+      _onHostMessage(slot!, peer!, line);
+    }
+
     sock.cast<List<int>>().transform(utf8.decoder).listen(
       (chunk) {
+        if (closed) return;
         buf.write(chunk);
-        final text = buf.toString();
-        final lines = text.split('\n');
+        if (buf.length > (authed ? maxControlMessageChars : maxPreAuthMessageChars) * 2 &&
+            !buf.toString().contains('\n')) {
+          // Host-side peers only send small control messages; never buffer more.
+          if (!authed) _recordAuthFailure(remoteAddr);
+          kill();
+          return;
+        }
+        final lines = buf.toString().split('\n');
         buf.clear();
         buf.write(lines.removeLast());
+        final limit = authed ? maxControlMessageChars : maxPreAuthMessageChars;
+        if (buf.length > limit) {
+          if (!authed) _recordAuthFailure(remoteAddr);
+          kill();
+          return;
+        }
         for (final line in lines) {
           if (line.trim().isEmpty) continue;
-          _onHostMessage(assignedSlot, peer, line);
+          if (line.length > limit) {
+            if (!authed) _recordAuthFailure(remoteAddr);
+            kill();
+            return;
+          }
+          handleLine(line);
+          if (closed) return;
         }
       },
-      onDone: () => _removeHostClient(assignedSlot),
-      onError: (_) => _removeHostClient(assignedSlot),
+      onDone: () {
+        authTimer.cancel();
+        closed = true;
+        if (slot != null) _removeHostClient(slot!);
+      },
+      onError: (_) {
+        authTimer.cancel();
+        kill();
+        if (slot != null) _removeHostClient(slot!);
+      },
+      cancelOnError: true,
     );
+  }
+
+  static String? _cleanNick(Object? raw) {
+    if (raw is! String) return null;
+    final t = raw.trim();
+    if (t.isEmpty) return null;
+    return t.length > 24 ? t.substring(0, 24) : t;
   }
 
   void _onHostMessage(int port, NetplayPeer peer, String raw) {
@@ -203,19 +330,22 @@ class NetplayService extends ChangeNotifier {
       final msg = jsonDecode(raw) as Map<String, dynamic>;
       switch (msg['t']) {
         case 'hello':
-          final nick = (msg['nick'] as String?)?.trim();
-          if (nick != null && nick.isNotEmpty) {
+          final nick = _cleanNick(msg['nick']);
+          if (nick != null) {
             peer.nickname = nick;
             _broadcastPeerList();
             notifyListeners();
           }
         case 'in':
-          final mask = (msg['m'] as int?) ?? 0;
+          final rawMask = msg['m'];
+          if (rawMask is! int) return;
+          final mask = rawMask & 0xFFFFF; // Libretro joypad ids only use 16 bits
           remoteJoypadMasks[port] = mask;
           // Relay input to other peers so everyone stays in sync
           _broadcastJson({'t': 'in', 'p': port, 'm': mask}, excludePort: port);
         case 'chat':
-          final text = (msg['msg'] as String?) ?? '';
+          var text = (msg['msg'] as String?) ?? '';
+          if (text.length > 300) text = text.substring(0, 300);
           if (text.isNotEmpty) {
             _addLog('${peer.nickname}: $text');
             _broadcastJson({'t': 'chat', 'from': peer.nickname, 'msg': text});
@@ -246,6 +376,7 @@ class NetplayService extends ChangeNotifier {
     required String host,
     int port = defaultTcpPort,
     required String nickname,
+    required String pairingCode,
   }) async {
     await disconnect();
     localNickname = nickname.trim().isEmpty ? '客端玩家' : nickname.trim();
@@ -265,7 +396,7 @@ class NetplayService extends ChangeNotifier {
       role = NetplayRole.client;
       statusMessage = '已連線至房主 $hostAddress:$tcpPort';
       _addLog('已連線至 $hostAddress:$tcpPort');
-      _sendJson(_clientSocket!, {'t': 'hello', 'nick': localNickname});
+      _sendJson(_clientSocket!, {'t': 'hello', 'nick': localNickname, 'code': pairingCode.trim()});
 
       final buf = StringBuffer();
       _clientSocket!.cast<List<int>>().transform(utf8.decoder).listen(
@@ -275,8 +406,18 @@ class NetplayService extends ChangeNotifier {
           final lines = text.split('\n');
           buf.clear();
           buf.write(lines.removeLast());
+          if (buf.length > maxStateMessageChars) {
+            _addLog('房主訊息過大，已中斷連線');
+            disconnect();
+            return;
+          }
           for (final line in lines) {
             if (line.trim().isEmpty) continue;
+            if (line.length > maxStateMessageChars) {
+              _addLog('房主訊息過大，已中斷連線');
+              disconnect();
+              return;
+            }
             _onClientMessage(line);
           }
         },
@@ -303,8 +444,13 @@ class NetplayService extends ChangeNotifier {
     try {
       final msg = jsonDecode(raw) as Map<String, dynamic>;
       switch (msg['t']) {
+        case 'denied':
+          statusMessage = (msg['msg'] as String?) ?? '配對碼錯誤';
+          _addLog(statusMessage);
+          disconnect();
         case 'welcome':
-          assignedPort = (msg['port'] as int?) ?? 1;
+          final wp = msg['port'];
+          assignedPort = (wp is int && wp >= 1 && wp <= 3) ? wp : 1;
           roomName = (msg['room'] as String?) ?? roomName;
           activeGameTitle = (msg['gameTitle'] as String?) ?? '';
           activeConsoleId = (msg['consoleId'] as String?) ?? '';
@@ -326,20 +472,23 @@ class NetplayService extends ChangeNotifier {
             }));
           notifyListeners();
         case 'in':
-          final p = (msg['p'] as int?) ?? 0;
-          final m = (msg['m'] as int?) ?? 0;
-          remoteJoypadMasks[p] = m;
+          final p = msg['p'];
+          final m = msg['m'];
+          if (p is! int || m is! int || p < 0 || p > 3) return;
+          remoteJoypadMasks[p] = m & 0xFFFFF;
         case 'state':
           final b64 = (msg['b64'] as String?) ?? '';
-          if (b64.isNotEmpty) {
+          if (b64.isNotEmpty && b64.length <= maxStateMessageChars) {
             final bytes = base64Decode(b64);
+            if (bytes.isEmpty || bytes.length > maxStateBytes) return;
             _addLog('已收到房主即時存檔同步 (${(bytes.length / 1024).toStringAsFixed(1)} KB)');
             onReceiveStateSync?.call(bytes);
             notifyListeners();
           }
         case 'chat':
           final from = (msg['from'] as String?) ?? '';
-          final text = (msg['msg'] as String?) ?? '';
+          var text = (msg['msg'] as String?) ?? '';
+          if (text.length > 300) text = text.substring(0, 300);
           _addLog('$from: $text');
           notifyListeners();
         case 'full':

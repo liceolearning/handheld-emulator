@@ -12,6 +12,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../l10n/app_strings.dart';
 import '../models/console_system.dart';
 import '../models/emulator_models.dart';
+import 'atomic_file.dart';
+import 'secure_store.dart';
 import 'core_download_service.dart';
 import 'free_games_service.dart';
 import 'google_drive_sync_service.dart';
@@ -144,7 +146,7 @@ class AppController extends ChangeNotifier {
       showFps: prefs.getBool('show_fps') ?? false,
       videoFilter: VideoFilterMode.fromId(prefs.getString('video_filter')),
       oauthClientId: prefs.getString('oauth_client_id') ?? '',
-      oauthClientSecret: prefs.getString('oauth_client_secret') ?? '',
+      oauthClientSecret: await SecureStore.readMigrating(prefs, 'oauth_client_secret') ?? '',
       cloudSyncFolderPath: prefs.getString('cloud_sync_folder_path') ?? '',
       customRomsDirPath: savedCustom.startsWith('content://')
           ? decodeAndroidTreeUri(savedCustom)
@@ -287,7 +289,7 @@ class AppController extends ChangeNotifier {
     await prefs.setBool('show_fps', settings.showFps);
     await prefs.setString('video_filter', settings.videoFilter.id);
     await prefs.setString('oauth_client_id', settings.oauthClientId);
-    await prefs.setString('oauth_client_secret', settings.oauthClientSecret);
+    await SecureStore.writeSecret(prefs, 'oauth_client_secret', settings.oauthClientSecret);
     await prefs.setString('cloud_sync_folder_path', settings.cloudSyncFolderPath);
     await prefs.setString('custom_roms_dir_path', settings.customRomsDirPath);
     await prefs.setString('custom_roms_tree_uri', settings.customRomsTreeUri);
@@ -739,6 +741,8 @@ class AppController extends ChangeNotifier {
   static bool _isDosUtility(String fileNameLower) =>
       _dosUtilityNames.contains(fileNameLower) ||
       fileNameLower == 'he_boot.bat' ||
+      fileNameLower.startsWith('he_game.') ||
+      fileNameLower.startsWith('he_tsr.') ||
       fileNameLower.startsWith('_he_') ||
       fileNameLower.startsWith('uninst') ||
       fileNameLower.startsWith('setup') ||
@@ -854,8 +858,9 @@ class AppController extends ChangeNotifier {
           : (sameDirExe.isNotEmpty ? sameDirExe.first : null);
 
       if (launchTarget != null) {
-        final targetBase = p.basename(launchTarget.path);
-        final isBatTarget = targetBase.toLowerCase().endsWith('.bat');
+        final safeTsr = _ensureDos83LauncherTarget(tsr, fallbackStem: 'HE_TSR');
+        final safeTarget = _ensureDos83LauncherTarget(launchTarget, fallbackStem: 'HE_GAME');
+        final isBatTarget = safeTarget.toLowerCase().endsWith('.bat');
         // Clean up any legacy non-8.3 launcher from v2.4.5 if present
         final legacyBat = File(p.join(tsrDir, '_he_dosv_boot.bat'));
         if (legacyBat.existsSync()) {
@@ -863,13 +868,12 @@ class AppController extends ChangeNotifier {
             legacyBat.deleteSync();
           } catch (_) {}
         }
-        // Strict MS-DOS 8.3 uppercase filename (7 + 3 chars) so DOSBox-SVN / DOSBox-core / DOSBox-X
-        // never truncate the launcher name to ~1.BAT.
+        // Strict MS-DOS 8.3 uppercase ASCII filename (7 + 3 chars) and pure ASCII content
         final autoBat = File(p.join(tsrDir, 'HE_BOOT.BAT'));
         final script = '@echo off\r\n'
-            '$tsrBase\r\n'
-            '${isBatTarget ? 'call $targetBase' : targetBase}\r\n';
-        autoBat.writeAsStringSync(script, flush: true);
+            '$safeTsr\r\n'
+            '${isBatTarget ? 'call $safeTarget' : safeTarget}\r\n';
+        autoBat.writeAsBytesSync(ascii.encode(script), flush: true);
         return autoBat.path;
       }
     }
@@ -883,6 +887,45 @@ class AppController extends ChangeNotifier {
       if (isAllowed(ext)) return exe.path;
     }
     return _pickPreferredExtractedRom(existing, allowedExts);
+  }
+
+  static final RegExp _dos83CharRe = RegExp(r"^[A-Za-z0-9_!#$%&'()\-\@^`{}~]+$");
+
+  /// Returns true iff [fileName] is a strict MS-DOS 8.3 pure-ASCII filename
+  /// without spaces or non-ASCII (e.g. CJK) characters.
+  static bool isValidDos83Name(String fileName) {
+    if (fileName.isEmpty || fileName.contains(' ')) return false;
+    final dotIdx = fileName.indexOf('.');
+    if (dotIdx == 0) return false;
+    if (dotIdx < 0) {
+      return fileName.length <= 8 && _dos83CharRe.hasMatch(fileName);
+    }
+    if (fileName.indexOf('.', dotIdx + 1) >= 0) return false; // multiple dots
+    final stem = fileName.substring(0, dotIdx);
+    final ext = fileName.substring(dotIdx + 1);
+    return stem.isNotEmpty &&
+        stem.length <= 8 &&
+        ext.isNotEmpty &&
+        ext.length <= 3 &&
+        _dos83CharRe.hasMatch(stem) &&
+        _dos83CharRe.hasMatch(ext);
+  }
+
+  static String _ensureDos83LauncherTarget(File target, {required String fallbackStem}) {
+    final base = p.basename(target.path);
+    if (isValidDos83Name(base)) {
+      return base.toUpperCase();
+    }
+    final rawExt = p.extension(base).replaceFirst('.', '').toUpperCase();
+    final safeExt = (rawExt.isNotEmpty && rawExt.length <= 3 && _dos83CharRe.hasMatch(rawExt))
+        ? rawExt
+        : 'EXE';
+    final aliasName = '${fallbackStem.toUpperCase()}.$safeExt';
+    final aliasFile = File(p.join(target.parent.path, aliasName));
+    if (!aliasFile.existsSync() || aliasFile.lengthSync() != target.lengthSync()) {
+      target.copySync(aliasFile.path);
+    }
+    return aliasName;
   }
 
   static bool _zipNeedsDosVAutoBoot(Archive archive) {
@@ -946,8 +989,10 @@ class AppController extends ChangeNotifier {
   /// natively support `.zip` (for example PS1 `.cue` + multi-`.bin`, NDS `.nds`,
   /// DOSBox-SVN/core/X, GBA, SNES, etc.), OR when a DOS/V archive contains a
   /// Japanese TSR driver (`DOSJP.COM`) + game `.EXE` without a launcher `.BAT`.
-  /// Safely extracts ALL files inside the archive (preventing ZIP-slip), verifies
-  /// cache completeness via a manifest file, and prioritizes index/launcher files.
+  ///
+  /// For DOS games, NEVER recursively deletes `zip_cache/<hash>` once extracted
+  /// and does NOT invalidate cache when file sizes change (preserving in-place
+  /// DOS game saves and config changes). Missing entries are repaired non-destructively.
   String prepareRomPathForCore(GameEntry game, String coreValidExtensions) {
     final romPath = game.romPath;
     if (romPath.isEmpty || !romPath.toLowerCase().endsWith('.zip')) {
@@ -963,27 +1008,29 @@ class AppController extends ChangeNotifier {
     if (!zipFile.existsSync()) return romPath;
 
     final isDosGame = game.consoleId == 'dos';
+    final cacheDir = Directory(p.join(appDataDir!.path, 'zip_cache', game.romHash));
+    final cacheRoot = p.normalize(cacheDir.absolute.path);
+    final manifestFile = File(p.join(cacheRoot, '.he_zip_manifest.json'));
+
     Archive? preDecodedArchive;
     if (exts.isEmpty || exts.contains('zip')) {
       if (!isDosGame) return romPath;
-      // Even for DOSBox-Pure (which natively supports .zip), check if this is a
-      // DOS/V archive with DOSJP.COM + game .EXE lacking a launcher .BAT.
-      try {
-        final decoded = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
-        if (!_zipNeedsDosVAutoBoot(decoded)) {
+      // Fast-path: if an extracted DOS/V cache already exists with HE_BOOT.BAT, reuse it
+      // without re-reading the entire .zip into memory.
+      if (!(cacheDir.existsSync() && manifestFile.existsSync())) {
+        try {
+          final decoded = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
+          if (!_zipNeedsDosVAutoBoot(decoded)) {
+            return romPath;
+          }
+          preDecodedArchive = decoded;
+        } catch (_) {
           return romPath;
         }
-        preDecodedArchive = decoded;
-      } catch (_) {
-        return romPath;
       }
     }
 
     try {
-      final cacheDir = Directory(p.join(appDataDir!.path, 'zip_cache', game.romHash));
-      final cacheRoot = p.normalize(cacheDir.absolute.path);
-      final manifestFile = File(p.join(cacheRoot, '.he_zip_manifest.json'));
-
       String? pickBoot(List<File> files) {
         if (isDosGame) {
           return resolveDosExtractedBootPath(files, exts, gameTitleHint: game.title);
@@ -1008,9 +1055,8 @@ class AppController extends ChangeNotifier {
                 break;
               }
               final f = File(p.normalize(p.joinAll([cacheRoot, ...p.posix.split(safeRel)])));
-              if (!p.isWithin(cacheRoot, f.path) ||
-                  !f.existsSync() ||
-                  (expectedSize >= 0 && f.lengthSync() != expectedSize)) {
+              final sizeMismatch = !isDosGame && expectedSize >= 0 && f.lengthSync() != expectedSize;
+              if (!p.isWithin(cacheRoot, f.path) || !f.existsSync() || sizeMismatch) {
                 complete = false;
                 break;
               }
@@ -1024,8 +1070,10 @@ class AppController extends ChangeNotifier {
         } catch (_) {}
       }
 
-      // Incomplete or missing cache: cleanly re-extract ALL safe entries
-      if (cacheDir.existsSync()) {
+      // Non-DOS games: cleanly re-extract ALL safe entries if cache is incomplete.
+      // DOS games: NEVER wipe cacheDir recursively so in-place game saves (.SAV/.DAT/.CFG)
+      // survive; only restore missing archive files non-destructively.
+      if (!isDosGame && cacheDir.existsSync()) {
         try {
           cacheDir.deleteSync(recursive: true);
         } catch (_) {}
@@ -1044,7 +1092,9 @@ class AppController extends ChangeNotifier {
         if (!p.isWithin(cacheRoot, outFile.path)) continue;
         outFile.parent.createSync(recursive: true);
         final data = entry.content as List<int>;
-        outFile.writeAsBytesSync(data, flush: true);
+        if (!isDosGame || !outFile.existsSync()) {
+          outFile.writeAsBytesSync(data, flush: true);
+        }
         extractedFiles.add(outFile);
         manifestEntries.add({'rel': safeRel, 'size': data.length});
       }
@@ -1606,6 +1656,7 @@ class AppController extends ChangeNotifier {
       if (res.requiresApkInstall && Platform.isAndroid) {
         final opened = await pcTranslationService.installDownloadedApk(
           res.extractedCoreFile!,
+          expectedPackage: core.androidPackageName,
         );
         await refreshInstalledPcRuntimes();
         notifyListeners();
@@ -1796,15 +1847,7 @@ class AppController extends ChangeNotifier {
     final tmp = File('${target.path}.tmp.${DateTime.now().microsecondsSinceEpoch}');
     try {
       await tmp.writeAsBytes(bytes, flush: true);
-      try {
-        if (Platform.isWindows && await target.exists()) {
-          await target.delete();
-        }
-        await tmp.rename(target.path);
-      } catch (_) {
-        await target.writeAsBytes(bytes, flush: true);
-        if (await tmp.exists()) await tmp.delete();
-      }
+      await AtomicFile.replace(tmp, target);
     } catch (_) {
       try {
         if (await tmp.exists()) await tmp.delete();

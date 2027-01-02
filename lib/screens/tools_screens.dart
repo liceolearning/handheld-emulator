@@ -999,6 +999,9 @@ class GamepadDiagnosticScreen extends StatefulWidget {
 class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
   final FocusNode _focusNode = FocusNode();
   StreamSubscription<GamepadButtonEvent>? _gamepadSub;
+  StreamSubscription<GamepadAnalogEvent>? _analogSub;
+  // Latest stick values per physical device (libretro range -32767..32767).
+  final Map<int, GamepadAnalogEvent> _analogByDevice = {};
   final Set<String> _pressedGamepadButtons = {};
   final Set<String> _pressedKeys = {};
   final List<String> _eventLog = [];
@@ -1008,6 +1011,13 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
   void initState() {
     super.initState();
     unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
+    _analogSub = GamepadInputService.instance.analogEvents.listen((ev) {
+      if (!mounted) return;
+      setState(() {
+        _lastDeviceName = ev.deviceName;
+        _analogByDevice[ev.deviceId] = ev;
+      });
+    });
     _gamepadSub = GamepadInputService.instance.events.listen((ev) {
       if (!mounted) return;
       setState(() {
@@ -1026,9 +1036,60 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
     });
   }
 
+  int _stickValue(int Function(GamepadAnalogEvent) pick) {
+    var best = 0;
+    for (final e in _analogByDevice.values) {
+      final v = pick(e);
+      if (v.abs() > best.abs()) best = v;
+    }
+    return best;
+  }
+
+  Widget _stickReadout(BuildContext context, String title, String xKey, int x, String yKey, int y) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          Text('$xKey: $x', key: ValueKey('stick_$xKey'), style: TextStyle(color: x != 0 ? primary : null)),
+          Text('$yKey: $y', key: ValueKey('stick_$yKey'), style: TextStyle(color: y != 0 ? primary : null)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAnalogStickCard(BuildContext context) {
+    final lx = _stickValue((e) => e.lx);
+    final ly = _stickValue((e) => e.ly);
+    final rx = _stickValue((e) => e.rx);
+    final ry = _stickValue((e) => e.ry);
+    return Card(
+      key: const ValueKey('analog_stick_card'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('類比搖桿即時監測', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                _stickReadout(context, '左搖桿 Left', 'LX', lx, 'LY', ly),
+                _stickReadout(context, '右搖桿 Right', 'RX', rx, 'RY', ry),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _gamepadSub?.cancel();
+    _analogSub?.cancel();
     unawaited(GamepadInputService.instance.releaseCapture());
     _focusNode.dispose();
     super.dispose();
@@ -1159,6 +1220,8 @@ class _GamepadDiagnosticScreenState extends State<GamepadDiagnosticScreen> {
               ),
             ),
             const SizedBox(height: 16),
+            _buildAnalogStickCard(context),
+            const SizedBox(height: 16),
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -1286,6 +1349,41 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       ),
     );
     return res == true;
+  }
+
+  bool _overwriteAllLocal = false;
+
+  /// Asked when a pulled file already exists locally: overwrite this / overwrite all / skip.
+  Future<bool> _confirmLocalOverwriteDialog(String relativePath) async {
+    if (_overwriteAllLocal) return true;
+    if (!mounted) return false;
+    final res = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('本機已有同名檔案'),
+        content: Text('「$relativePath」已存在於本機，是否覆蓋？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'skip'),
+            child: const Text('略過'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'all'),
+            child: const Text('全部覆蓋'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'one'),
+            child: const Text('覆蓋此檔'),
+          ),
+        ],
+      ),
+    );
+    if (res == 'all') {
+      _overwriteAllLocal = true;
+      return true;
+    }
+    return res == 'one';
   }
 
   Future<void> _toggle() async {
@@ -1566,6 +1664,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       destDir: destDir,
       pairingCode: pin,
       preserveSubdirs: true,
+      onConfirmOverwrite: _confirmLocalOverwriteDialog,
     );
     if (res.ok && res.file != null && rf.type == 'rom') {
       await widget.controller.importRomFile(res.file!, copyToRomsDir: false);
@@ -1591,6 +1690,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       _progressLabel = '準備拉取 $label...';
     });
 
+    _overwriteAllLocal = false;
     final destDir = _destDirForType(files.first.type);
     final res = await widget.controller.lanService.pullFilesFromPeer(
       baseUrl: target,
@@ -1599,6 +1699,7 @@ class _WifiTransferScreenState extends State<WifiTransferScreen> {
       pairingCode: pin,
       preserveSubdirs: true,
       shouldCancel: () => _cancelTransfer || !mounted,
+      onConfirmOverwrite: _confirmLocalOverwriteDialog,
       onProgress: (done, total, rel) {
         if (!mounted) return;
         setState(() {

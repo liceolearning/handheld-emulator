@@ -20,6 +20,26 @@ class GamepadButtonEvent {
   final String deviceName;
 }
 
+/// Analog stick snapshot. Values are in the libretro range -32767..32767
+/// (positive Y is down). Left stick = (lx, ly), right stick = (rx, ry).
+class GamepadAnalogEvent {
+  const GamepadAnalogEvent({
+    required this.lx,
+    required this.ly,
+    required this.rx,
+    required this.ry,
+    this.deviceId = 0,
+    this.deviceName = 'Gamepad',
+  });
+
+  final int lx;
+  final int ly;
+  final int rx;
+  final int ry;
+  final int deviceId;
+  final String deviceName;
+}
+
 /// Unified physical USB / Bluetooth gamepad input service across:
 /// - Android native `EventChannel` (`KeyEvent` + `MotionEvent` triggers/hat/stick)
 /// - Windows 11 native XInput polling via `libretro_host.dll` (`he_xinput_poll_mask`)
@@ -108,10 +128,17 @@ class GamepadInputService {
 
   Stream<GamepadButtonEvent> get events => _controller.stream;
 
+  final StreamController<GamepadAnalogEvent> _analogController =
+      StreamController<GamepadAnalogEvent>.broadcast();
+
+  /// Analog stick updates (Android `type: 'analog'` events, Windows XInput polling).
+  Stream<GamepadAnalogEvent> get analogEvents => _analogController.stream;
+
   int _captureRefCount = 0;
   StreamSubscription<dynamic>? _androidSub;
   Timer? _windowsPollTimer;
   int _lastWindowsMask = 0;
+  List<int> _lastWindowsSticks = const [0, 0, 0, 0];
   LibretroFfiService? _ffi;
 
   Future<void> acquireCapture({LibretroFfiService? ffi}) async {
@@ -146,6 +173,18 @@ class GamepadInputService {
         _androidSub = _gamepadEventsChannel.receiveBroadcastStream().listen(
           (dynamic raw) {
             if (raw is Map) {
+              if (raw['type'] == 'analog') {
+                int asInt(Object? v) => v is num ? v.toInt() : 0;
+                _analogController.add(GamepadAnalogEvent(
+                  lx: asInt(raw['lx']),
+                  ly: asInt(raw['ly']),
+                  rx: asInt(raw['rx']),
+                  ry: asInt(raw['ry']),
+                  deviceId: asInt(raw['deviceId']),
+                  deviceName: raw['deviceName']?.toString() ?? 'Gamepad',
+                ));
+                return;
+              }
               final button = raw['button']?.toString() ?? '';
               final down = raw['down'] == true;
               final label = raw['label']?.toString() ?? button.toUpperCase();
@@ -167,6 +206,7 @@ class GamepadInputService {
 
     if (Platform.isWindows && _windowsPollTimer == null) {
       _lastWindowsMask = 0;
+      _lastWindowsSticks = const [0, 0, 0, 0];
       _windowsPollTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
         final ffi = _ffi;
         if (ffi == null) return;
@@ -174,7 +214,26 @@ class GamepadInputService {
           ffi.init();
         }
         if (!ffi.isNativeAvailable) return;
-        final mask = ffi.pollXInputMask(0);
+        final dynamic state = ffi.pollXInputState(0);
+        if (state == null) return;
+        final int mask = state.mask as int;
+        final int lx = state.lx as int;
+        final int ly = state.ly as int;
+        final int rx = state.rx as int;
+        final int ry = state.ry as int;
+        if (lx != _lastWindowsSticks[0] ||
+            ly != _lastWindowsSticks[1] ||
+            rx != _lastWindowsSticks[2] ||
+            ry != _lastWindowsSticks[3]) {
+          _lastWindowsSticks = [lx, ly, rx, ry];
+          _analogController.add(GamepadAnalogEvent(
+            lx: lx,
+            ly: ly,
+            rx: rx,
+            ry: ry,
+            deviceName: 'XInput Gamepad',
+          ));
+        }
         if (mask == _lastWindowsMask) return;
         final changed = mask ^ _lastWindowsMask;
         _lastWindowsMask = mask;
@@ -200,5 +259,6 @@ class GamepadInputService {
     _windowsPollTimer?.cancel();
     _windowsPollTimer = null;
     _lastWindowsMask = 0;
+    _lastWindowsSticks = const [0, 0, 0, 0];
   }
 }

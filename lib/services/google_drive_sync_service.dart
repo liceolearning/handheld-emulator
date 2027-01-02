@@ -8,6 +8,8 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'secure_store.dart';
+
 class CloudSaveEntry {
   CloudSaveEntry({
     required this.fileId,
@@ -92,8 +94,9 @@ class GoogleDriveSyncService {
 
   Future<void> loadSavedSession() async {
     final prefs = await SharedPreferences.getInstance();
-    _accessToken = prefs.getString(_kAccessToken);
-    _refreshToken = prefs.getString(_kRefreshToken);
+    // Tokens live in the platform keystore; legacy plaintext prefs are migrated then deleted.
+    _accessToken = await SecureStore.readMigrating(prefs, _kAccessToken);
+    _refreshToken = await SecureStore.readMigrating(prefs, _kRefreshToken);
     final expMs = prefs.getInt(_kExpiresAt);
     _expiresAt = expMs != null ? DateTime.fromMillisecondsSinceEpoch(expMs) : null;
     _userEmail = prefs.getString(_kUserEmail);
@@ -102,8 +105,8 @@ class GoogleDriveSyncService {
 
   Future<void> signOut() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kAccessToken);
-    await prefs.remove(_kRefreshToken);
+    await SecureStore.removeSecret(prefs, _kAccessToken);
+    await SecureStore.removeSecret(prefs, _kRefreshToken);
     await prefs.remove(_kExpiresAt);
     await prefs.remove(_kUserEmail);
     await prefs.remove(_kRootFolderId);
@@ -318,8 +321,8 @@ class GoogleDriveSyncService {
 
   Future<void> _persistTokens() async {
     final prefs = await SharedPreferences.getInstance();
-    if (_accessToken != null) await prefs.setString(_kAccessToken, _accessToken!);
-    if (_refreshToken != null) await prefs.setString(_kRefreshToken, _refreshToken!);
+    if (_accessToken != null) await SecureStore.writeSecret(prefs, _kAccessToken, _accessToken!);
+    if (_refreshToken != null) await SecureStore.writeSecret(prefs, _kRefreshToken, _refreshToken!);
     if (_expiresAt != null) await prefs.setInt(_kExpiresAt, _expiresAt!.millisecondsSinceEpoch);
     if (_userEmail != null) await prefs.setString(_kUserEmail, _userEmail!);
     if (_rootFolderId != null) await prefs.setString(_kRootFolderId, _rootFolderId!);

@@ -51,6 +51,11 @@ HE_API void he_input_send_key(int32_t down, uint32_t retro_keycode,
 HE_API void he_input_set_mouse(int16_t dx, int16_t dy, int32_t left,
                                int32_t right, int32_t middle);
 HE_API uint32_t he_xinput_poll_mask(int32_t port);
+HE_API int32_t he_xinput_poll_state(int32_t port, uint32_t *out_mask, int16_t *out_lx,
+                                    int16_t *out_ly, int16_t *out_rx, int16_t *out_ry);
+HE_API void he_input_clear_keyboard(void);
+HE_API void he_input_set_controller_device(int32_t port, uint32_t device);
+HE_API void he_rewind_set_memory_limit_mb(int32_t max_mb);
 
 // Save States (Instant Save / Load)
 HE_API int32_t he_state_save_to_file(const char *state_path);

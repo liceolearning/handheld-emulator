@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/console_system.dart';
 import '../models/emulator_models.dart';
 import '../services/app_controller.dart';
+import '../services/atomic_file.dart';
 import '../services/gamepad_input_service.dart';
 import '../services/libretro_ffi_service.dart';
 import '../services/netplay_service.dart';
@@ -37,8 +38,25 @@ class GamePlayScreen extends StatefulWidget {
 class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObserver {
   final FocusNode _keyboardFocus = FocusNode();
   StreamSubscription<GamepadButtonEvent>? _gamepadSub;
+  StreamSubscription<GamepadAnalogEvent>? _analogSub;
   Timer? _frameTimer;
   Timer? _turboTimer;
+  bool _timersStarted = false;
+  bool _isAppBackgrounded = false;
+  // Latest analog stick state per physical device id (libretro range -32767..32767).
+  final Map<int, GamepadAnalogEvent> _analogByDevice = {};
+
+  /// Consoles whose cores expect RETRO_DEVICE_ANALOG on port 0 (sticks matter).
+  static const Set<String> _analogConsoles = {
+    'ps1',
+    'n64',
+    'saturn',
+    'psp',
+    'dc',
+    'prboom',
+  };
+  static const int _retroDeviceAnalog = 5;
+  static const int _stickDpadThreshold = 14000;
   Timer? _sramAutoSaveTimer;
   bool _exiting = false;
   bool _sramFlushedOnExit = false;
@@ -105,8 +123,19 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     widget.controller.applySystemOrientation();
     unawaited(GamepadInputService.instance.acquireCapture(ffi: widget.controller.ffiService));
     _gamepadSub = GamepadInputService.instance.events.listen((ev) {
-      if (!mounted || _isPaused) return;
+      if (!mounted) return;
+      // Button-up events must always get through (even while paused / backgrounded)
+      // so a button released during the menu never stays stuck after resume.
+      if (ev.down && (_isPaused || _isAppBackgrounded)) return;
       _handleGamepadButton(ev.button, ev.down);
+    });
+    _analogSub = GamepadInputService.instance.analogEvents.listen((ev) {
+      if (!mounted) return;
+      if (ev.lx == 0 && ev.ly == 0 && ev.rx == 0 && ev.ry == 0) {
+        _analogByDevice.remove(ev.deviceId);
+      } else {
+        _analogByDevice[ev.deviceId] = ev;
+      }
     });
     _bootEngine();
   }
@@ -130,6 +159,9 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
+      if (state != AppLifecycleState.detached) {
+        _enterBackground();
+      }
       if (_usingNativeCore) {
         widget.controller.ffiService.setAudioPaused(true);
       }
@@ -138,11 +170,62 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
         unawaited(_flushSram(syncToCloud: true));
       }
     } else if (state == AppLifecycleState.resumed) {
-      if (_usingNativeCore) {
-        widget.controller.ffiService.setAudioPaused(_isPaused);
-      }
+      _leaveBackground();
     }
   }
+
+  /// Stops the emulation/turbo timers and audio while the app is not in the foreground,
+  /// and releases every held input so nothing stays stuck across the transition.
+  void _enterBackground() {
+    if (_isAppBackgrounded) return;
+    _isAppBackgrounded = true;
+    _frameTimer?.cancel();
+    _frameTimer = null;
+    _turboTimer?.cancel();
+    _turboTimer = null;
+    _releaseAllActiveInputs();
+    if (_usingNativeCore) {
+      widget.controller.ffiService.setAudioPaused(true);
+    }
+  }
+
+  void _leaveBackground() {
+    if (!_isAppBackgrounded) return;
+    _isAppBackgrounded = false;
+    if (_exiting || !mounted) return;
+    if (_timersStarted) _startFrameAndTurboTimers();
+    if (_usingNativeCore) {
+      // Keep audio paused when the quick menu is open.
+      widget.controller.ffiService.setAudioPaused(_isPaused);
+    }
+  }
+
+  /// Releases every held input source: joypad mask, held actions/turbo, running macros,
+  /// keyboard keys, mouse buttons, analog sticks and on-screen pointer state.
+  void _releaseAllActiveInputs() {
+    _joypadMask = 0;
+    _heldActions.clear();
+    _macroRunToken++; // cancels any in-flight macro sequence
+    _analogByDevice.clear();
+    _mouseClicking = false;
+    if (_isRewinding) _isRewinding = false;
+    if (_usingNativeCore) {
+      final ffi = widget.controller.ffiService;
+      for (var port = 0; port < 4; port++) {
+        ffi.setJoypadMask(port, 0);
+      }
+      if (_isAnalogConsole) {
+        for (var port = 0; port < 4; port++) {
+          ffi.setAnalog(port, 0, 0, 0);
+          ffi.setAnalog(port, 1, 0, 0);
+        }
+      }
+      ffi.clearKeyboard();
+      ffi.setMouse(left: 0, right: 0, middle: 0);
+    }
+  }
+
+  bool get _isAnalogConsole => _analogConsoles.contains(widget.game.consoleId);
 
   void _toggleMute() {
     setState(() => _isMuted = !_isMuted);
@@ -199,6 +282,10 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     _usingNativeCore = true;
     ffi.setAudioMuted(_isMuted);
     ffi.setAudioPaused(false);
+    if (_isAnalogConsole) {
+      ffi.setControllerDevice(0, _retroDeviceAnalog);
+    }
+    ffi.setRewindMemoryLimitMb(Platform.isAndroid ? 64 : 128);
     ffi.configureRewind(enabled: widget.controller.settings.enableRewind);
     final sramFile = widget.controller.getLocalSaveFile(
       widget.game.consoleId,
@@ -212,7 +299,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     _startTimers();
   }
 
-  void _startTimers() {
+  void _startFrameAndTurboTimers() {
     final profile = widget.controller.resolveControlProfile(widget.game.romHash);
     _lastTurboIntervalMs = profile.turboIntervalMs;
     _turboTimer?.cancel();
@@ -222,6 +309,12 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     );
     _frameTimer?.cancel();
     _frameTimer = Timer.periodic(const Duration(milliseconds: 16), (_) => _onTick());
+  }
+
+  void _startTimers() {
+    _timersStarted = true;
+    // If the app is currently backgrounded, timers are (re)started on resume.
+    if (!_isAppBackgrounded) _startFrameAndTurboTimers();
     _sramAutoSaveTimer?.cancel();
     _sramAutoSaveTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (!_isPaused && _bootErrorMessage == null && !_exiting) {
@@ -243,7 +336,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     if (_usingNativeCore) {
       widget.controller.ffiService.setAudioPaused(_isPaused);
     }
-    if (_isPaused) return;
+    if (_isPaused || _isAppBackgrounded) return;
     if (_bootErrorMessage != null) return;
 
     final profile = widget.controller.resolveControlProfile(widget.game.romHash);
@@ -262,6 +355,18 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
     // Combine Single/Turbo (from both ControlMappingProfile and VirtualPadConfig)
     // and dispatch any Gamepad -> Virtual Keyboard / Virtual Mouse mappings!
     var effectiveMask = _joypadMask;
+    final analogConsole = _isAnalogConsole;
+    final lx = _aggregateStickAxis((e) => e.lx);
+    final ly = _aggregateStickAxis((e) => e.ly);
+    final rx = _aggregateStickAxis((e) => e.rx);
+    final ry = _aggregateStickAxis((e) => e.ry);
+    if (!analogConsole) {
+      // Non-analog consoles: left stick behaves as a D-pad.
+      if (lx < -_stickDpadThreshold) effectiveMask |= 1 << RetroButton.left;
+      if (lx > _stickDpadThreshold) effectiveMask |= 1 << RetroButton.right;
+      if (ly < -_stickDpadThreshold) effectiveMask |= 1 << RetroButton.up;
+      if (ly > _stickDpadThreshold) effectiveMask |= 1 << RetroButton.down;
+    }
     var mouseDx = 0;
     var mouseDy = 0;
 
@@ -337,6 +442,13 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
         } else {
           ffi.setJoypadMask(_inputPort, effectiveMask);
         }
+        if (analogConsole) {
+          final analogPort = net.isConnected
+              ? (net.role == NetplayRole.client ? net.assignedPort : 0)
+              : _inputPort;
+          ffi.setAnalog(analogPort, 0, lx, ly);
+          ffi.setAnalog(analogPort, 1, rx, ry);
+        }
         for (var i = 0; i < _speedMultiplier; i++) {
           ffi.runFrame();
         }
@@ -397,6 +509,16 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
       _fpsCounter = 0;
       _lastFpsTick = now;
     }
+  }
+
+  /// Picks, per axis, the value with the largest magnitude across all physical devices.
+  int _aggregateStickAxis(int Function(GamepadAnalogEvent) pick) {
+    var best = 0;
+    for (final e in _analogByDevice.values) {
+      final v = pick(e);
+      if (v.abs() > best.abs()) best = v;
+    }
+    return best;
   }
 
   /// Dispatches a gamepad button press/release (from either virtual pad or physical controller),
@@ -500,10 +622,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
       }
       final bytes = tmp.readAsBytesSync();
       try {
-        if (Platform.isWindows && target.existsSync()) {
-          target.deleteSync();
-        }
-        tmp.renameSync(target.path);
+        AtomicFile.replaceSync(tmp, target);
       } catch (_) {
         target.writeAsBytesSync(bytes, flush: true);
         if (tmp.existsSync()) tmp.deleteSync();
@@ -662,6 +781,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
   Future<void> _quickLoad() => _loadFromSlot(SaveSlotRecord.quickSlot);
 
   void _openQuickMenu() {
+    _releaseAllActiveInputs();
     setState(() => _isPaused = true);
     final s = widget.controller.strings;
 
@@ -1254,6 +1374,7 @@ class _GamePlayScreenState extends State<GamePlayScreen> with WidgetsBindingObse
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _gamepadSub?.cancel();
+    _analogSub?.cancel();
     unawaited(GamepadInputService.instance.releaseCapture());
     widget.controller.netplayService.onReceiveStateSync = null;
     _frameTimer?.cancel();

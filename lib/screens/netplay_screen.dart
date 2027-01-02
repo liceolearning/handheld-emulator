@@ -21,6 +21,7 @@ class _NetplayScreenState extends State<NetplayScreen> {
   final _hostIpCtrl = TextEditingController();
   final _portCtrl = TextEditingController(text: '${NetplayService.defaultTcpPort}');
   final _chatCtrl = TextEditingController();
+  final _pairCodeCtrl = TextEditingController();
   GameEntry? _selectedGame;
 
   @override
@@ -40,6 +41,7 @@ class _NetplayScreenState extends State<NetplayScreen> {
     _hostIpCtrl.dispose();
     _portCtrl.dispose();
     _chatCtrl.dispose();
+    _pairCodeCtrl.dispose();
     super.dispose();
   }
 
@@ -65,10 +67,17 @@ class _NetplayScreenState extends State<NetplayScreen> {
       );
       return;
     }
+    if (_pairCodeCtrl.text.trim().length != 6) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請輸入房主畫面上顯示的 6 位數配對碼')),
+      );
+      return;
+    }
     final res = await widget.controller.netplayService.joinRoom(
       host: ip,
       port: port,
       nickname: _nickCtrl.text,
+      pairingCode: _pairCodeCtrl.text,
     );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(res.message)));
@@ -315,6 +324,17 @@ class _NetplayScreenState extends State<NetplayScreen> {
                                   child: const Text('加入'),
                                 ),
                               )),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _pairCodeCtrl,
+                          keyboardType: TextInputType.number,
+                          maxLength: 6,
+                          decoration: const InputDecoration(
+                            labelText: '房主配對碼（6 位數，房主畫面顯示）',
+                            isDense: true,
+                            counterText: '',
+                          ),
+                        ),
                         const SizedBox(height: 10),
                         Row(
                           children: [

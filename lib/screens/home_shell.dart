@@ -1774,7 +1774,7 @@ class _HomeShellState extends State<HomeShell> {
                 onTap: () => showLicensePage(
                   context: context,
                   applicationName: s.t('app_name'),
-                  applicationVersion: kGooglePlayBuild ? '2.4.6 (Google Play)' : '2.4.6',
+                  applicationVersion: kGooglePlayBuild ? '2.4.7 (Google Play)' : '2.4.7',
                   applicationLegalese: '永久免費非商業版：不含廣告、浮水印或任何商業追蹤 SDK；支援標準開源 Libretro 核心介面並標示各核心授權。',
                 ),
               ),

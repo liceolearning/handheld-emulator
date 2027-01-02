@@ -232,6 +232,14 @@ class LibretroFfiService {
   late final void Function(int, int, int) _sendKey;
   late final void Function(int, int, int, int, int) _setMouse;
   int Function(int)? _xinputPollMask;
+  void Function(int, int, int, int)? _setAnalog;
+  void Function(int, int)? _setControllerDevice;
+  void Function()? _clearKeyboard;
+  void Function(int)? _setRewindMemoryLimit;
+  int Function(int, ffi.Pointer<ffi.Uint32>, ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>,
+      ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>)? _xinputPollState;
+  ffi.Pointer<ffi.Uint32>? _xiMask;
+  ffi.Pointer<ffi.Int16>? _xiAxes;
   late final int Function(ffi.Pointer<Utf8>) _stateSave;
   late final int Function(ffi.Pointer<Utf8>) _stateLoad;
   late final int Function(ffi.Pointer<Utf8>) _sramSave;
@@ -288,6 +296,41 @@ class LibretroFfiService {
         _xinputPollMask = lib.lookupFunction<ffi.Uint32 Function(ffi.Int32), int Function(int)>('he_xinput_poll_mask');
       } catch (_) {
         _xinputPollMask = null;
+      }
+      // Optional exports (older host builds may lack them): keep backward compatible.
+      try {
+        _setAnalog = lib.lookupFunction<ffi.Void Function(ffi.Int32, ffi.Int32, ffi.Int16, ffi.Int16),
+            void Function(int, int, int, int)>('he_input_set_analog');
+      } catch (_) {
+        _setAnalog = null;
+      }
+      try {
+        _setControllerDevice = lib.lookupFunction<ffi.Void Function(ffi.Int32, ffi.Uint32),
+            void Function(int, int)>('he_input_set_controller_device');
+      } catch (_) {
+        _setControllerDevice = null;
+      }
+      try {
+        _clearKeyboard = lib.lookupFunction<ffi.Void Function(), void Function()>('he_input_clear_keyboard');
+      } catch (_) {
+        _clearKeyboard = null;
+      }
+      try {
+        _setRewindMemoryLimit = lib.lookupFunction<ffi.Void Function(ffi.Int32), void Function(int)>(
+            'he_rewind_set_memory_limit_mb');
+      } catch (_) {
+        _setRewindMemoryLimit = null;
+      }
+      try {
+        _xinputPollState = lib.lookupFunction<
+            ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint32>, ffi.Pointer<ffi.Int16>,
+                ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>),
+            int Function(int, ffi.Pointer<ffi.Uint32>, ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>,
+                ffi.Pointer<ffi.Int16>, ffi.Pointer<ffi.Int16>)>('he_xinput_poll_state');
+        _xiMask ??= calloc<ffi.Uint32>();
+        _xiAxes ??= calloc<ffi.Int16>(4);
+      } catch (_) {
+        _xinputPollState = null;
       }
       _stateSave = lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>), int Function(ffi.Pointer<Utf8>)>('he_state_save_to_file');
       _stateLoad = lib.lookupFunction<ffi.Int32 Function(ffi.Pointer<Utf8>), int Function(ffi.Pointer<Utf8>)>('he_state_load_from_file');
@@ -402,6 +445,36 @@ class LibretroFfiService {
     if (_nativeAvailable) {
       _setMouse(dx, dy, left, right, middle);
     }
+  }
+
+  void setAnalog(int port, int stickIndex, int x, int y) {
+    if (_nativeAvailable) _setAnalog?.call(port, stickIndex, x, y);
+  }
+
+  /// RETRO_DEVICE_JOYPAD = 1, RETRO_DEVICE_ANALOG = 5.
+  void setControllerDevice(int port, int device) {
+    if (_nativeAvailable) _setControllerDevice?.call(port, device);
+  }
+
+  /// Releases every held keyboard key inside the core and drops pending key state.
+  void clearKeyboard() {
+    if (_nativeAvailable) _clearKeyboard?.call();
+  }
+
+  void setRewindMemoryLimitMb(int mb) {
+    if (_nativeAvailable) _setRewindMemoryLimit?.call(mb);
+  }
+
+  /// Windows XInput snapshot (buttons + both analog sticks). Returns null when unavailable
+  /// or when no controller is connected on [port].
+  ({int mask, int lx, int ly, int rx, int ry})? pollXInputState(int port) {
+    final fn = _xinputPollState;
+    final m = _xiMask;
+    final a = _xiAxes;
+    if (!_nativeAvailable || fn == null || m == null || a == null) return null;
+    final ok = fn(port, m, a, a + 1, a + 2, a + 3);
+    if (ok == 0) return null;
+    return (mask: m.value, lx: a[0], ly: a[1], rx: a[2], ry: a[3]);
   }
 
   int pollXInputMask(int port) {

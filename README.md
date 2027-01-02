@@ -1,4 +1,4 @@
-# Handheld Emulator (`掌機模擬器`) v2.4.6
+# Handheld Emulator (`掌機模擬器`) v2.4.7
 
 > **Language / 語言**：English ([README.md](./README.md)) | **[繁體中文說明書 (README.zh-TW.md)](./README.zh-TW.md)**
 
@@ -10,6 +10,16 @@ An ad-free, watermark-free, permanently free cross-platform game emulator for **
 - **Dual-Copy Saves (Local + Google Drive)**: Keep 1 copy locally on your device + 1 backup copy via Google Drive, with automatic atomic SRAM saving on back-button exit, backgrounding, 30-second periodic checkpoints, and game unload.
 
 ---
+
+## What's new in v2.4.7 (full audit fixes)
+
+- **DOS save safety**: the extracted ZIP cache is never wiped when archive file sizes change; in-game `.SAV/.DAT/.CFG` progress survives, only missing files are extracted. Long/CJK file names get an 8.3 launcher alias.
+- **Wi-Fi transfer**: pairing-code brute-force lockout (HTTP 429: 5 failures per IP / 15 global / 5 min), anonymous requests no longer extend the idle timer, long transfers are not killed as "idle", pulls ask before overwriting (this file / all / skip) and a failed pull never damages the original. Transport is plain HTTP on the LAN: use trusted Wi-Fi only.
+- **Netplay**: 6-digit pairing code shown by the host and required by joiners; message size limits; repeated failures are blocked.
+- **Core downloads**: ELF/PE header + CPU architecture check, SHA-256 ledger (trust-on-first-use; a change is reported), APK signature/package check before install. The Google Play flavor (`--flavor play`) automatically disables runtime core downloads.
+- **Credentials**: Google Drive tokens and client_secret moved to Android Keystore / Windows DPAPI (legacy plaintext is migrated then deleted).
+- **Input & play**: dual analog sticks, per-controller isolation, all inputs released on background/menu, rewind memory cap, IPS patches require a valid EOF, save-file write errors are reported, atomic save replacement.
+- See `THIRD_PARTY_NOTICES.md` for per-core licenses (Non-commercial cores are flagged). Core counts: the personal APK bundles 25 cores, the `play` flavor 15.
 
 ## Key Features
 
@@ -51,9 +61,9 @@ Ensure your phone and Windows 11 PC are on the **same Wi-Fi network**.
 ## Running & Building on Windows 11 (x64)
 
 ### Beginner Mode (Zero Developer Tools Needed)
-1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.6-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.6`, **verify its SHA-256 checksum**, extract to `dist_win11`, and launch immediately!
+1. Download the pre-built Cloud EXE package (`handheld-emu-v2.4.7-win11-x64.zip`) and double-click `handheld_emulator.exe` — OR download standalone **`build_win11.bat`** and double-click it to auto-download `v2.4.7`, **verify its SHA-256 checksum**, extract to `dist_win11`, and launch immediately!
 2. **VC++ Runtime**: Starting in v2.4.3, the portable ZIP bundles official Microsoft Visual C++ 2015–2022 x64 CRT DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `concrt140.dll`) for clean Windows 11 machines. If needed on stripped-down systems, you can also install the official [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-### Local Compilation Mode (Requires Source Archive `handheld-emu-v2.4.6-src.zip`)
+### Local Compilation Mode (Requires Source Archive `handheld-emu-v2.4.7-src.zip`)
 1. Install [Flutter SDK](https://docs.flutter.dev/get-started/install/windows) (e.g., `C:\flutter`) and [Visual Studio 2022 Community](https://visualstudio.microsoft.com/downloads/) with **"Desktop development with C++"**.
-2. Extract the full source archive (`handheld-emu-v2.4.6-src.zip`, containing `lib/`, `android/`, `windows/`, `native/`, `pubspec.yaml`) and double-click **`build_win11.bat`** to compile `dist_win11\handheld_emulator.exe` + `libretro_host.dll`.
+2. Extract the full source archive (`handheld-emu-v2.4.7-src.zip`, containing `lib/`, `android/`, `windows/`, `native/`, `pubspec.yaml`) and double-click **`build_win11.bat`** to compile `dist_win11\handheld_emulator.exe` + `libretro_host.dll`.

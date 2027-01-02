@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
-set "APP_VERSION=v2.4.6"
+set "APP_VERSION=v2.4.7"
 set "ZIP_NAME=handheld-emu-%APP_VERSION%-win11-x64.zip"
 set "CLOUD_EXE_URL=https://github.com/liceolearning/handheld-emulator/releases/download/%APP_VERSION%/%ZIP_NAME%"
 set "CLOUD_SHA256_URL=https://github.com/liceolearning/handheld-emulator/releases/download/%APP_VERSION%/%ZIP_NAME%.sha256"

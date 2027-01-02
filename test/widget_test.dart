@@ -324,6 +324,7 @@ void main() {
       host: '127.0.0.1',
       port: testPort,
       nickname: 'C71-2P',
+      pairingCode: host.hostPairingCode,
     );
     expect(joinRes.ok, isTrue);
     expect(client.role, NetplayRole.client);
