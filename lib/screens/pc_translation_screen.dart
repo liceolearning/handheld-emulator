@@ -296,8 +296,10 @@ class _PcTranslationScreenState extends State<PcTranslationScreen> {
                                 if (pendingInstall && isAndroid)
                                   FilledButton.tonalIcon(
                                     onPressed: () async {
-                                      await c.pcTranslationService
-                                          .installDownloadedApk(downloadedFile);
+                                      await c.pcTranslationService.installDownloadedApk(
+                                        downloadedFile,
+                                        expectedPackage: core.androidPackageName,
+                                      );
                                       await _refreshRuntimes();
                                     },
                                     icon: const Icon(Icons.install_mobile_rounded, size: 16),

@@ -235,14 +235,14 @@ Future<void> showPreLaunchCorePickerSheet(
 
                 const SizedBox(height: 10),
                 Text(
-                  '選擇此遊戲的合規開源核心（共 ${sys.availableCores.length} 個可用）',
+                  '選擇此遊戲的合規開源核心（共 ${CoreDownloadService.allowedCoresFor(sys).length} 個可用）',
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
                 ),
                 const SizedBox(height: 8),
 
-                ...sys.availableCores.map((core) {
+                ...CoreDownloadService.allowedCoresFor(sys).map((core) {
                   final installed = controller.isCoreInstalled(core.id);
                   final isSelected = chosenCoreId == core.id && game.customCorePath == null;
                   final prog = dlProgress[core.id];

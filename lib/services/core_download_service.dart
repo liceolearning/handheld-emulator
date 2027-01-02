@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../models/console_system.dart';
+import 'atomic_file.dart';
 
 /// True for the Google Play distribution. Runtime native .so downloading is disabled there.
 ///
@@ -79,6 +80,20 @@ class CoreDownloadService {
   };
 
   static bool isCoreBlocked(String coreId) => blockedCoreReasons.containsKey(coreId);
+
+  /// Returns false for cores that must be excluded in a Google Play build
+  /// (Non-commercial licensed cores and standalone APK installer runtimes).
+  static bool isCoreAllowedInCurrentBuild(CoreSpec core, {bool? googlePlayBuild}) {
+    final isPlay = googlePlayBuild ?? kGooglePlayBuild;
+    if (!isPlay) return true;
+    return !core.isNonCommercial && !core.isApkInstallerCore;
+  }
+
+  /// Returns the cores of [sys] eligible for the current distribution flavor.
+  static List<CoreSpec> allowedCoresFor(ConsoleSystem sys, {bool? googlePlayBuild}) =>
+      sys.availableCores
+          .where((c) => isCoreAllowedInCurrentBuild(c, googlePlayBuild: googlePlayBuild))
+          .toList();
 
   /// Returns the official open-source download URL for a specific [CoreSpec].
   /// Supports both official Libretro Buildbot cores and official GitHub Release PC cores
@@ -278,12 +293,7 @@ class CoreDownloadService {
             rethrow;
           }
           await sink.close();
-          if (await outFile.exists()) {
-            try {
-              await outFile.delete();
-            } catch (_) {}
-          }
-          await tmpFile.rename(outFile.path);
+          await AtomicFile.replace(tmpFile, outFile);
           onProgress?.call(1.0, '下載完成，準備啟動安裝程式');
           return CoreDownloadResult(
             ok: true,
@@ -386,16 +396,15 @@ class CoreDownloadService {
             final outPath = p.join(coresDir.path, p.basename(item.name));
             final outFile = File(outPath);
             final tmpOut = File('$outPath.part_${DateTime.now().microsecondsSinceEpoch}');
-            await tmpOut.writeAsBytes(item.content as List<int>, flush: true);
+            await tmpOut.writeAsBytes(contentBytes, flush: true);
             try {
-              if (await outFile.exists()) await outFile.delete();
-              extracted = await tmpOut.rename(outPath);
+              await AtomicFile.replace(tmpOut, outFile);
+              extracted = outFile;
             } catch (_) {
-              await outFile.writeAsBytes(item.content as List<int>, flush: true);
               try {
                 if (await tmpOut.exists()) await tmpOut.delete();
               } catch (_) {}
-              extracted = outFile;
+              rethrow;
             }
             break;
           }

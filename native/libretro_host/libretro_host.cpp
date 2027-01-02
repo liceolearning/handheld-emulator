@@ -1428,10 +1428,12 @@ HE_API void he_audio_set_volume(float volume) {
 }
 
 HE_API void he_input_set_joypad_mask(int32_t port, uint32_t button_mask) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
   if (port >= 0 && port < 4) g_host.joypad_mask[port] = button_mask;
 }
 
 HE_API void he_input_set_analog(int32_t port, int32_t stick_index, int16_t x, int16_t y) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
   if (port >= 0 && port < 4 && stick_index >= 0 && stick_index < 2) {
     g_host.analog[port][stick_index][0] = x;
     g_host.analog[port][stick_index][1] = y;
@@ -1458,6 +1460,7 @@ HE_API void he_input_set_controller_device(int32_t port, uint32_t device) {
 }
 
 HE_API void he_input_set_pointer(int16_t x, int16_t y, int32_t pressed) {
+  std::lock_guard<std::mutex> lock(g_host.mtx);
   g_host.pointer_x = x;
   g_host.pointer_y = y;
   g_host.pointer_pressed = pressed;

@@ -251,9 +251,16 @@ class AppController extends ChangeNotifier {
     }
 
     await driveService.loadSavedSession();
-    bundledCoresById = Map<String, String>.from(
-      await pcTranslationService.discoverBundledAndroidCores(),
-    );
+    final rawBundled = await pcTranslationService.discoverBundledAndroidCores();
+    if (kGooglePlayBuild) {
+      final disallowedIds = {
+        for (final sys in ConsoleCatalog.all)
+          for (final c in sys.availableCores)
+            if (!CoreDownloadService.isCoreAllowedInCurrentBuild(c)) c.id,
+      };
+      rawBundled.removeWhere((id, _) => disallowedIds.contains(id));
+    }
+    bundledCoresById = Map<String, String>.from(rawBundled);
     if (!kGooglePlayBuild) {
       await refreshInstalledPcRuntimes();
     }

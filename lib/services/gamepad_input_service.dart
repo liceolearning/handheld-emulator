@@ -214,13 +214,13 @@ class GamepadInputService {
           ffi.init();
         }
         if (!ffi.isNativeAvailable) return;
-        final dynamic state = ffi.pollXInputState(0);
+        final state = ffi.pollXInputState(0);
         if (state == null) return;
-        final int mask = state.mask as int;
-        final int lx = state.lx as int;
-        final int ly = state.ly as int;
-        final int rx = state.rx as int;
-        final int ry = state.ry as int;
+        final mask = state.mask;
+        final lx = state.lx;
+        final ly = state.ly;
+        final rx = state.rx;
+        final ry = state.ry;
         if (lx != _lastWindowsSticks[0] ||
             ly != _lastWindowsSticks[1] ||
             rx != _lastWindowsSticks[2] ||

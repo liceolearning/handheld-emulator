@@ -60,8 +60,8 @@ android {
             dimension = "distribution"
             // Google Play Store compliant build:
             // - Signed with release upload keystore (upload-keystore.jks)
-            // - Bundles 15 verified 16KB-aligned open-source Libretro cores in jniLibs
-            // - No REQUEST_INSTALL_PACKAGES, no runtime .so/.apk downloads
+            // - Bundles 15 verified 16KB-aligned Libretro cores in play/jniLibs (Non-commercial cores filtered at runtime; prune before Play submission)
+            // - FLUTTER_APP_FLAVOR=play automatically disables runtime .so/.apk downloads (no REQUEST_INSTALL_PACKAGES)
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else {
@@ -72,6 +72,7 @@ android {
             dimension = "distribution"
             // Personal sideload build:
             // - Keeps debug signature so existing v1.x users can upgrade in-place without uninstalling
+            // - Bundles 25 verified 16KB-aligned arm64-v8a Libretro cores in personal/jniLibs
             // - Supports online core downloads + PC Translation Layer bridge
             signingConfig = signingConfigs.getByName("debug")
         }

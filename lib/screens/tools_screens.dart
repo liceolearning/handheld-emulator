@@ -2541,7 +2541,10 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
       await widget.controller.importCoreFileForId(core.id, file);
       if (core.isApkInstallerCore && Platform.isAndroid) {
         final stored = widget.controller.getDownloadedCoreFile(core.id) ?? file;
-        await widget.controller.pcTranslationService.installDownloadedApk(stored);
+        await widget.controller.pcTranslationService.installDownloadedApk(
+          stored,
+          expectedPackage: core.androidPackageName,
+        );
         await widget.controller.refreshInstalledPcRuntimes();
       }
       if (mounted) {
@@ -2882,7 +2885,7 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
                           ],
                         ),
                         const Divider(height: 18),
-                        ...sys.availableCores.map((core) {
+                        ...CoreDownloadService.allowedCoresFor(sys).map((core) {
                           final isBundled = widget.controller.isBundledCore(core.id);
                           final isInstalled = widget.controller.isCoreInstalled(core.id);
                           final downloadedFile =
@@ -3020,7 +3023,10 @@ class _CoreBiosManagerScreenState extends State<CoreBiosManagerScreen> {
                                         FilledButton.tonalIcon(
                                           onPressed: () async {
                                             await widget.controller.pcTranslationService
-                                                .installDownloadedApk(downloadedFile);
+                                                .installDownloadedApk(
+                                              downloadedFile,
+                                              expectedPackage: core.androidPackageName,
+                                            );
                                             await widget.controller.refreshInstalledPcRuntimes();
                                           },
                                           icon: const Icon(Icons.install_mobile_rounded, size: 16),
